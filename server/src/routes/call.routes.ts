@@ -704,17 +704,63 @@ router.get('/conversation-insights', authenticate, requireRole(['admin', 'agent'
 // 2. All calls with filter tabs (Admin & Agent)
 router.get('/', authenticate, requireRole(['admin', 'agent']), async (req: Request, res: Response) => {
   try {
-    const { filter, search, language } = req.query as { filter?: string; search?: string; language?: string };
+    const { filter, search, language, status, direction, date, startDate, endDate, phone } = req.query as {
+      filter?: string;
+      search?: string;
+      language?: string;
+      status?: string;
+      direction?: string;
+      date?: string;
+      startDate?: string;
+      endDate?: string;
+      phone?: string;
+    };
 
     const where: any = {};
 
-    if (filter === 'incoming') where.direction = 'incoming';
-    else if (filter === 'outgoing') where.direction = 'outgoing';
-    else if (filter === 'transferred') where.transferred = true;
+    if (direction && direction !== 'all') {
+      where.direction = direction;
+    } else if (filter === 'incoming') {
+      where.direction = 'incoming';
+    } else if (filter === 'outgoing') {
+      where.direction = 'outgoing';
+    }
+
+    if (status && status !== 'all') {
+      if (status === 'initiated') {
+        where.status = 'initiated';
+      } else if (status === 'ringing') {
+        where.status = 'ringing';
+      } else if (status === 'connected') {
+        where.status = { in: ['connected', 'active', 'in-progress', 'answered'] };
+      } else if (status === 'completed') {
+        where.status = 'completed';
+      } else if (status === 'failed') {
+        where.status = { in: ['failed', 'missed', 'rejected', 'busy', 'no-answer'] };
+      } else {
+        where.status = status;
+      }
+    } else if (filter === 'transferred') where.transferred = true;
     else if (filter === 'active') where.status = 'active';
     else if (filter === 'completed') where.status = 'completed';
     else if (filter === 'queued') where.status = 'queued';
     else if (filter === 'missed') where.status = 'missed';
+
+    if (phone) {
+      where.customerPhone = { contains: phone };
+    }
+
+    if (date) {
+      const startOfDay = new Date(date);
+      startOfDay.setHours(0, 0, 0, 0);
+      const endOfDay = new Date(date);
+      endOfDay.setHours(23, 59, 59, 999);
+      where.startTime = { gte: startOfDay, lte: endOfDay };
+    } else if (startDate || endDate) {
+      where.startTime = {};
+      if (startDate) where.startTime.gte = new Date(startDate);
+      if (endDate) where.startTime.lte = new Date(endDate);
+    }
 
     if (language) {
       where.language = language;

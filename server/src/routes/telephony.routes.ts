@@ -485,7 +485,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
     const callLang = language === 'ta' ? 'ta' : 'en';
     const callId = 'pstn_ai_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
 
-    // 3. Create CallRecord in Database
+    // 3. Create CallRecord in Database with initial status "initiated"
     const callRecord = await prisma.callRecord.create({
       data: {
         callId,
@@ -497,7 +497,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
         agentName: req.user!.name,
         type: 'ai_voice',
         direction: 'outgoing',
-        status: 'ringing',
+        status: 'initiated',
         language: callLang,
         startTime: new Date(),
         providerName: 'twilio'
@@ -508,7 +508,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
     if (io) {
       io.to('role:agent').to('role:admin').emit('call:status_changed', {
         callId,
-        status: 'ringing',
+        status: 'initiated',
         direction: 'outgoing',
         type: 'ai_voice',
         customerName: callRecord.customerName,
@@ -549,8 +549,18 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
 
         await prisma.callRecord.update({
           where: { id: callRecord.id },
-          data: { providerCallSid: twilioCall.sid }
+          data: { providerCallSid: twilioCall.sid, status: 'ringing' }
         });
+
+        if (io) {
+          io.to('role:agent').to('role:admin').emit('call:status_changed', {
+            callId,
+            status: 'ringing',
+            direction: 'outgoing',
+            type: 'ai_voice',
+            providerCallSid: twilioCall.sid
+          });
+        }
 
         console.log(`[Outbound AI Call] Dispatched Twilio call ${twilioCall.sid} to ${maskedNumber}`);
       } catch (twilioErr: any) {
@@ -558,6 +568,49 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
       }
     } else {
       console.log(`[Outbound AI Call] Running in simulation/dev mode for ${maskedNumber} (Twilio credentials unconfigured or test line).`);
+      // In simulation mode, transition from initiated -> ringing -> connected
+      setTimeout(async () => {
+        try {
+          await prisma.callRecord.update({
+            where: { id: callRecord.id },
+            data: { status: 'ringing' }
+          });
+          if (io) {
+            io.to('role:agent').to('role:admin').emit('call:status_changed', {
+              callId,
+              status: 'ringing',
+              direction: 'outgoing',
+              type: 'ai_voice'
+            });
+          }
+        } catch { }
+      }, 1500);
+
+      setTimeout(async () => {
+        try {
+          await prisma.callRecord.update({
+            where: { id: callRecord.id },
+            data: { status: 'connected' }
+          });
+          if (io) {
+            io.to('role:agent').to('role:admin').emit('call:status_changed', {
+              callId,
+              status: 'connected',
+              direction: 'outgoing',
+              type: 'ai_voice'
+            });
+            io.to('role:agent').to('role:admin').emit('call:transcript', {
+              callId,
+              sender: 'ai',
+              senderName: 'KAIRA AI Specialist',
+              text: callLang === 'ta'
+                ? `வணக்கம் ${customerName || 'வாடிக்கையாளர்'}, நான் கைரா (KAIRA) AI உதவியாளர். உங்களுக்கு இன்று எவ்வாறு உதவ முடியும்?`
+                : `Hello ${customerName || 'there'}, this is KAIRA AI Voice Specialist calling from Customer Support. How may I assist you today?`,
+              timestamp: new Date().toISOString()
+            });
+          }
+        } catch { }
+      }, 3500);
     }
 
     res.json({
