@@ -157,7 +157,7 @@ router.post('/outbound-call', telephonyLimiter, authenticate, requireRole(['agen
 });
 
 // 1c. Immediate Call Termination Endpoint
-router.post('/terminate-call', authenticate, requireRole(['agent', 'admin']), async (req: Request, res: Response) => {
+router.post('/terminate-call', authenticate, requireRole(['agent', 'admin', 'customer']), async (req: Request, res: Response) => {
   try {
     const { callId } = req.body;
     if (!callId) {
@@ -454,9 +454,11 @@ router.post('/ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'a
 });
 
 // 4A-1. Dedicated High-Performance Outbound AI Calling API with Twilio Bidirectional Media Streams
-router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'admin']), async (req: Request, res: Response) => {
+router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'admin', 'customer']), async (req: Request, res: Response) => {
   try {
     const { customerId, customerName, customerPhone, countryCode, language } = req.body;
+    const effectiveCustomerId = req.user?.role === 'customer' ? req.user.id : (customerId || null);
+    const effectiveCustomerName = req.user?.role === 'customer' ? (req.user.name || customerName || 'Valued Customer') : (customerName || 'Customer');
     if (!customerPhone) {
       res.status(400).json({ success: false, error: 'Customer phone number is required.' });
       return;
@@ -490,11 +492,11 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
       data: {
         callId,
         providerCallSid: callId,
-        customerId: customerId || null,
-        customerName: customerName || `Customer (${maskedNumber})`,
+        customerId: effectiveCustomerId,
+        customerName: effectiveCustomerName || `Customer (${maskedNumber})`,
         customerPhone: normalizedNumber,
-        agentId: req.user!.id,
-        agentName: req.user!.name,
+        agentId: req.user!.role === 'customer' ? null : req.user!.id,
+        agentName: req.user!.role === 'customer' ? 'KAIRA AI' : req.user!.name,
         type: 'ai_voice',
         direction: 'outgoing',
         status: 'initiated',

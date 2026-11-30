@@ -11,11 +11,12 @@ import { AudioDeviceModal } from '../components/AudioDeviceModal.js';
 import { audioDeviceManager } from '../services/audioDevice.js';
 import { CallRecord, CallTranscript, LanguageCode, SUPPORTED_LANGUAGES } from '../types.js';
 import {
-  PhoneCall, PhoneOff, Mic, MicOff, Volume2, VolumeX,
+  Phone, PhoneCall, PhoneOutgoing, PhoneOff, Mic, MicOff, Volume2, VolumeX,
   Clock, ShieldAlert, Sparkles, MessageSquare, History, User as UserIcon,
   Headphones, Globe, Star, Users, CheckCircle2, RefreshCw, Settings,
   Send, Download, Lightbulb, Play, Pause, Bot, Radio, FileText, CheckCircle, Trash2
 } from 'lucide-react';
+import { OutboundDialerAndLogs } from '../components/OutboundDialerAndLogs.js';
 import { SentimentBadge } from '../components/SentimentBadge.js';
 import { LiveSentimentCard } from '../components/LiveSentimentCard.js';
 import { PostCallSentimentSummary } from '../components/PostCallSentimentSummary.js';
@@ -63,6 +64,9 @@ export const CustomerDashboard: React.FC = () => {
   const [callStatus, setCallStatus] = useState<
     'idle' | 'connecting' | 'ringing' | 'queued' | 'active_agent' | 'active_ai' | 'transferring' | 'active_admin' | 'ended'
   >('idle');
+
+  // Calling Channel: 'dialer' (Interactive DTMF Phone Dial Pad) or 'browser' (WebRTC Microphone Call)
+  const [callChannelMode, setCallChannelMode] = useState<'dialer' | 'browser'>('dialer');
 
   const [callId, setCallId] = useState<string | null>(null);
   const [duration, setDuration] = useState(0);
@@ -1600,52 +1604,103 @@ export const CustomerDashboard: React.FC = () => {
         {/* Central Call Actions & Active UI */}
         <div className="p-4 sm:p-8 text-center flex flex-col items-center justify-center">
           {callStatus === 'idle' && (
-            <div className="w-full max-w-2xl py-2 sm:py-4">
-              {/* PRIMARY HERO: Call KAIRA AI Voice Agent */}
-              <div className="p-4 sm:p-6 lg:p-8 rounded-3xl border-2 border-emerald-200/80 bg-gradient-to-br from-emerald-50/60 via-white to-teal-50/40 text-left shadow-xl shadow-emerald-100/50 relative overflow-hidden transition-all hover:border-emerald-400">
-                <div className="absolute -top-12 -right-12 w-48 h-48 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
-
-                <div className="relative z-10 space-y-4 sm:space-y-5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-white flex items-center justify-center shadow-lg shadow-emerald-500/30 shrink-0">
-                      <Bot className="w-8 h-8 sm:w-9 sm:h-9" />
-                    </div>
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                      24/7 INSTANT AI SUPPORT • NO WAITING
-                    </span>
-                  </div>
-
-                  <div>
-                    <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
-                      {t('call.card_ai_title')}
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                      {t('call.card_ai_desc')}
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] font-semibold text-slate-500">
-                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-emerald-700 flex items-center gap-1 shadow-2xs">
-                      ⚡ &lt;1.2s
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 flex items-center gap-1 shadow-2xs">
-                      🌐 {SUPPORTED_LANGUAGES[selectedLanguage]?.name} ({SUPPORTED_LANGUAGES[selectedLanguage]?.nativeName})
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 flex items-center gap-1 shadow-2xs">
-                      🎙️ HD Voice
-                    </span>
-                  </div>
-
-                  <button
-                    onClick={() => requestRecordingConsent('ai')}
-                    className="w-full min-h-[50px] sm:min-h-[54px] py-3.5 sm:py-4 rounded-2xl bg-gradient-to-r from-emerald-600 via-green-600 to-emerald-700 hover:from-emerald-700 hover:to-emerald-800 text-white font-extrabold text-sm sm:text-base shadow-xl shadow-emerald-600/30 hover:shadow-2xl hover:shadow-emerald-600/40 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 sm:gap-3"
-                  >
-                    <PhoneCall className="w-5 h-5 animate-bounce" />
-                    <span>{t('call.card_ai_btn')}</span>
-                  </button>
-                </div>
+            <div className="w-full max-w-4xl py-2 sm:py-4">
+              {/* Channel Selector: Interactive Phone Dial Pad vs Browser WebRTC Microphone */}
+              <div className="flex items-center justify-center p-1.5 bg-slate-100 rounded-2xl border border-slate-200 mb-6 max-w-lg mx-auto shadow-inner">
+                <button
+                  type="button"
+                  onClick={() => setCallChannelMode('dialer')}
+                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                    callChannelMode === 'dialer'
+                      ? 'bg-white text-indigo-700 shadow-sm border border-indigo-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <PhoneCall className="w-4 h-4 text-indigo-600" />
+                  <span>Interactive Dial Pad</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCallChannelMode('browser')}
+                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                    callChannelMode === 'browser'
+                      ? 'bg-white text-emerald-700 shadow-sm border border-emerald-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Mic className="w-4 h-4 text-emerald-600" />
+                  <span>Browser Microphone</span>
+                </button>
               </div>
+
+              {callChannelMode === 'dialer' ? (
+                <div className="text-left w-full">
+                  <OutboundDialerAndLogs
+                    token={token}
+                    currentUser={user}
+                  />
+                </div>
+              ) : (
+                <div className="w-full max-w-2xl mx-auto">
+                  {/* PRIMARY HERO: Call KAIRA AI Voice Agent */}
+                  <div className="p-4 sm:p-6 lg:p-8 rounded-3xl border-2 border-emerald-200/80 bg-gradient-to-br from-emerald-50/60 via-white to-teal-50/40 text-left shadow-xl shadow-emerald-100/50 relative overflow-hidden transition-all hover:border-emerald-400">
+                    <div className="absolute -top-12 -right-12 w-48 h-48 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
+
+                    <div className="relative z-10 space-y-4 sm:space-y-5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-white flex items-center justify-center shadow-lg shadow-emerald-500/30 shrink-0">
+                          <Bot className="w-8 h-8 sm:w-9 sm:h-9" />
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 self-start sm:self-auto">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                          24/7 INSTANT AI SUPPORT • NO WAITING
+                        </span>
+                      </div>
+
+                      <div>
+                        <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
+                          {t('call.card_ai_title')}
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                          {t('call.card_ai_desc')}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] font-semibold text-slate-500">
+                        <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-emerald-700 flex items-center gap-1 shadow-2xs">
+                          ⚡ &lt;1.2s
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 flex items-center gap-1 shadow-2xs">
+                          🌐 {SUPPORTED_LANGUAGES[selectedLanguage]?.name} ({SUPPORTED_LANGUAGES[selectedLanguage]?.nativeName})
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 flex items-center gap-1 shadow-2xs">
+                          🎙️ HD Voice
+                        </span>
+                      </div>
+
+                      <button
+                        onClick={() => requestRecordingConsent('ai')}
+                        className="w-full min-h-[50px] sm:min-h-[54px] py-3.5 sm:py-4 rounded-2xl bg-gradient-to-r from-emerald-600 via-green-600 to-emerald-700 hover:from-emerald-700 hover:to-emerald-800 text-white font-extrabold text-sm sm:text-base shadow-xl shadow-emerald-600/30 hover:shadow-2xl hover:shadow-emerald-600/40 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 sm:gap-3"
+                      >
+                        <PhoneCall className="w-5 h-5 animate-bounce" />
+                        <span>{t('call.card_ai_btn')}</span>
+                      </button>
+
+                      <div className="pt-3 border-t border-emerald-100 flex items-center justify-between text-xs text-slate-600">
+                        <span>Prefer calling with DTMF dial pad & real phone line?</span>
+                        <button
+                          type="button"
+                          onClick={() => setCallChannelMode('dialer')}
+                          className="font-bold text-indigo-700 hover:text-indigo-900 flex items-center gap-1 cursor-pointer underline"
+                        >
+                          <Phone className="w-3.5 h-3.5" />
+                          <span>Switch to Phone Dial Pad</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

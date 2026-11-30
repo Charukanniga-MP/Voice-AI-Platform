@@ -2935,6 +2935,16 @@ export const AdminDashboard: React.FC = () => {
 
               {/* Filter Tabs */}
               <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-2xl border border-slate-200 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('outbound')}
+                  className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
+                  title="Open Outbound AI Phone Dialer with DTMF Pad & Call Logs"
+                >
+                  <PhoneOutgoing className="w-3.5 h-3.5" />
+                  <span>Outbound Dialer &amp; Pad</span>
+                </button>
+                <div className="h-4 w-px bg-slate-300 mx-1 hidden sm:block" />
                 {(['all', 'incoming', 'outgoing', 'transferred', 'active', 'completed', 'missed'] as const).map((f) => (
                   <button
                     key={f}

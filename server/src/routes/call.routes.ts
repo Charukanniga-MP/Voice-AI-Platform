@@ -702,7 +702,7 @@ router.get('/conversation-insights', authenticate, requireRole(['admin', 'agent'
 });
 
 // 2. All calls with filter tabs (Admin & Agent)
-router.get('/', authenticate, requireRole(['admin', 'agent']), async (req: Request, res: Response) => {
+router.get('/', authenticate, requireRole(['admin', 'agent', 'customer']), async (req: Request, res: Response) => {
   try {
     const { filter, search, language, status, direction, date, startDate, endDate, phone } = req.query as {
       filter?: string;
@@ -717,6 +717,10 @@ router.get('/', authenticate, requireRole(['admin', 'agent']), async (req: Reque
     };
 
     const where: any = {};
+
+    if (req.user?.role === 'customer') {
+      where.customerId = req.user.id;
+    }
 
     if (direction && direction !== 'all') {
       where.direction = direction;
