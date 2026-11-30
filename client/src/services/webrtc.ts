@@ -106,6 +106,14 @@ export class WebRTCManager {
   // Pre-unlock audio element in response to user click gesture (prevents browser Autoplay blocking)
   public unlockAudio(): void {
     try {
+      if (this.audioContext && this.audioContext.state === 'suspended') {
+        this.audioContext.resume().catch(() => {});
+      } else if (!this.audioContext && typeof window !== 'undefined') {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx) {
+          this.audioContext = new AudioCtx();
+        }
+      }
       const audio = this.getAudioElement();
       if (!audio.src && !audio.srcObject) {
         audio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -258,6 +266,9 @@ export class WebRTCManager {
   // Request user microphone permission with preferred device
   public async getMicrophoneStream(preferredDeviceId?: string): Promise<MediaStream> {
     if (this.localStream && this.localStream.active) {
+      if (this.isRecording) {
+        this.attachLocalStreamToRecording(this.localStream);
+      }
       return this.localStream;
     }
 
@@ -265,6 +276,9 @@ export class WebRTCManager {
     this.localStream = await audioDeviceManager.requestMicrophoneAccess(deviceId);
     if (this.localStream.getAudioTracks().length > 0) {
       this.bindTrackListeners(this.localStream.getAudioTracks()[0]);
+    }
+    if (this.isRecording) {
+      this.attachLocalStreamToRecording(this.localStream);
     }
     return this.localStream;
   }
@@ -296,6 +310,9 @@ export class WebRTCManager {
       this.localStream = newStream;
       newAudioTrack.enabled = !this.isMuted;
       this.bindTrackListeners(newAudioTrack);
+      if (this.isRecording) {
+        this.attachLocalStreamToRecording(newStream);
+      }
       console.log(`[WebRTC] Switched active microphone to device: ${deviceId}`);
     } catch (err) {
       console.error('[WebRTC] Failed to switch microphone:', err);
@@ -770,26 +787,35 @@ export class WebRTCManager {
     }
   }
 
-  public setCallId(id: string | null): void {
+  public setCallId(id: string | null, authToken?: string): void {
     this.callId = id;
+    if (authToken) {
+      this.authToken = authToken;
+    }
   }
 
   public getCallId(): string | null {
     return this.callId;
   }
 
+  public setAuthToken(token: string | null): void {
+    this.authToken = token;
+  }
+
   public getTotalReconnectCount(): number {
     return this.totalReconnectCount;
   }
 
-  // Clean up all streams and close peer connection
-  
   // Start high-fidelity bidirectional WebRTC call recording
   public setRecordingConsent(consent: 'granted' | 'declined' | 'not_requested'): void {
     this.recordingConsent = consent;
   }
 
-  public startRecording(): void {
+  public getRecordingConsent(): 'granted' | 'declined' | 'not_requested' {
+    return this.recordingConsent;
+  }
+
+  public startRecording(localStreamOverride?: MediaStream): void {
     if (this.recordingConsent !== 'granted' || this.isRecording || !this.callId) return;
     try {
       if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') return;
@@ -806,12 +832,17 @@ export class WebRTCManager {
       this.recordingDestination = this.audioContext.createMediaStreamDestination();
       const dest = this.recordingDestination;
 
-      // 1. Connect local microphone audio track to recording mixer
-      if (this.localStream && this.localStream.getAudioTracks().length > 0) {
+      // 1. Connect local microphone audio track (customer voice) to recording mixer
+      const streamToMix = localStreamOverride || this.localStream;
+      if (streamToMix && streamToMix.getAudioTracks().length > 0) {
         try {
-          this.localAudioSource = this.audioContext.createMediaStreamSource(this.localStream);
+          if (this.localAudioSource) {
+            try { this.localAudioSource.disconnect(); } catch { }
+          }
+          this.localAudioSource = this.audioContext.createMediaStreamSource(streamToMix);
+          // Only connect to recording destination (DO NOT connect mic to speakers to prevent acoustic feedback loop)
           this.localAudioSource.connect(dest);
-          console.log('[WebRTC Recording] Local microphone connected to recording stream.');
+          console.log('[WebRTC Recording] Local customer microphone connected to recording stream.');
         } catch (e) {
           console.warn('[WebRTC Recording] Could not mix local track:', e);
         }
@@ -820,6 +851,9 @@ export class WebRTCManager {
       // 2. Connect remote peer audio track (human agent/specialist) to recording mixer
       if (this.remoteStream && this.remoteStream.getAudioTracks().length > 0) {
         try {
+          if (this.remoteAudioSource) {
+            try { this.remoteAudioSource.disconnect(); } catch { }
+          }
           this.remoteAudioSource = this.audioContext.createMediaStreamSource(this.remoteStream);
           this.remoteAudioSource.connect(dest);
           console.log('[WebRTC Recording] Remote peer audio connected to recording stream.');
@@ -850,11 +884,42 @@ export class WebRTCManager {
   }
 
   /**
+   * Dynamically connect or replace the local microphone track in the active recording mixer
+   */
+  public attachLocalStreamToRecording(stream?: MediaStream): void {
+    const targetStream = stream || this.localStream;
+    if (!targetStream || !this.isRecording || !this.audioContext || !this.recordingDestination) {
+      return;
+    }
+    if (targetStream.getAudioTracks().length === 0) {
+      return;
+    }
+    try {
+      if (this.localAudioSource) {
+        try {
+          this.localAudioSource.disconnect();
+        } catch { }
+      }
+      this.localAudioSource = this.audioContext.createMediaStreamSource(targetStream);
+      // Connect to recording destination only (never to audioContext.destination to avoid feedback loop)
+      this.localAudioSource.connect(this.recordingDestination);
+      console.log('[WebRTC Recording] Dynamically attached local customer microphone to active recording.');
+    } catch (err) {
+      console.warn('[WebRTC Recording] Could not attach local stream to recording:', err);
+    }
+  }
+
+  /**
    * Mix an HTMLAudioElement (AI agent TTS voice) into the recording stream
    * so it is captured simultaneously with the user's microphone.
    * Also connects to speaker output so the user hears the AI in real time.
    */
   public mixAudioElement(audioElement: HTMLAudioElement): boolean {
+    // If recording consent was granted and callId exists, start recording now if not started
+    if (!this.isRecording && this.recordingConsent === 'granted' && this.callId) {
+      this.startRecording();
+    }
+
     if (!this.isRecording || !this.audioContext || !this.recordingDestination) {
       return false;
     }
@@ -894,6 +959,7 @@ export class WebRTCManager {
       const onEndOrError = () => {
         audioElement.removeEventListener('ended', onEndOrError);
         audioElement.removeEventListener('error', onEndOrError);
+        audioElement.removeEventListener('pause', onEndOrError);
         try {
           aiGain.disconnect();
           aiSource.disconnect();
@@ -901,6 +967,7 @@ export class WebRTCManager {
       };
       audioElement.addEventListener('ended', onEndOrError);
       audioElement.addEventListener('error', onEndOrError);
+      audioElement.addEventListener('pause', onEndOrError);
 
       console.log('[WebRTC Recording] Successfully mixed AI agent voice into recording destination.');
       return true;
@@ -960,7 +1027,7 @@ export class WebRTCManager {
             // Upload recording to /api/calls/:callId/recording
             let res: Response | null = null;
             try {
-              res = await fetch(`/api/calls/${currentCallId}/recording`, {
+              res = await fetch(`/api/calls/${encodeURIComponent(currentCallId)}/recording`, {
                 method: 'POST',
                 headers,
                 body: formData
@@ -993,6 +1060,11 @@ export class WebRTCManager {
 
       try {
         if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+          if (this.mediaRecorder.state === 'recording') {
+            try {
+              this.mediaRecorder.requestData();
+            } catch { }
+          }
           this.mediaRecorder.stop();
         } else {
           resolve();
@@ -1008,8 +1080,13 @@ export class WebRTCManager {
     return this.isRecording;
   }
 
-  public endCall() {
-    this.stopAndUploadRecording().catch(() => {});
+  public async endCall(): Promise<void> {
+    try {
+      await this.stopAndUploadRecording();
+    } catch (err) {
+      console.warn('[WebRTC] Error during stopAndUploadRecording in endCall:', err);
+    }
+
     if (this.remoteStream) {
       this.remoteStream.getTracks().forEach(track => track.stop());
       this.remoteStream = null;

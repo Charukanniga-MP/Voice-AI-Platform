@@ -644,6 +644,13 @@ export const CustomerDashboard: React.FC = () => {
       }
       setActivePartner({ name: 'KAIRA AI', role: 'ai', language: data.language });
 
+      // Ensure bidirectional recording is active if consent was granted
+      if (recordingConsentRef.current === 'granted' && !webrtcManager.getIsRecording()) {
+        webrtcManager.setCallId(data.callId, token || undefined);
+        webrtcManager.setRecordingConsent('granted');
+        webrtcManager.startRecording();
+      }
+
       // Enforce single greeting per call session
       if (greetedCallsRef.current.has(data.callId) || data.greetingPlayed || !data.greeting) {
         console.log('[Customer] Greeting already played or suppressed for call:', data.callId);
@@ -962,14 +969,14 @@ export const CustomerDashboard: React.FC = () => {
     socket.on('call:resumed', () => setIsCallHeld(false));
 
     // 11. Call ended
-    socket.on('call:ended', (data: { callId: string; duration?: number }) => {
+    socket.on('call:ended', async (data: { callId: string; duration?: number }) => {
       transitionState('ENDED', 'Remote peer ended call');
       setRatingComment('');
       setRatingVal(5);
       setRatingSubmitted(false);
       setRatingCallId(data.callId || callId);
-      cleanupCall();
-      fetchHistory();
+      await cleanupCall();
+      await fetchHistory();
     });
 
     // 12. Real-Time Customer Sentiment
@@ -1257,7 +1264,7 @@ export const CustomerDashboard: React.FC = () => {
   // 1. Customer initiates Support Agent Voice Call
   const handleStartAgentCall = async (consent: 'granted' | 'declined') => {
     recordingConsentRef.current = consent;
-    webrtcManager.setRecordingConsent('not_requested');
+    webrtcManager.setRecordingConsent(consent);
     try {
       // Check microphone permission first
       const perm = await audioDeviceManager.checkMicrophonePermission();
@@ -1281,6 +1288,11 @@ export const CustomerDashboard: React.FC = () => {
 
       const newCallId = 'kaira_agent_call_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
       setCallId(newCallId);
+      webrtcManager.setCallId(newCallId, token || undefined);
+
+      if (consent === 'granted') {
+        void persistRecordingConsent(newCallId);
+      }
 
       const socket = getSocket();
       socket.emit('customer:call_agent', {
@@ -1302,7 +1314,7 @@ export const CustomerDashboard: React.FC = () => {
   // 2. Customer initiates AI Voice Assistant Call
   const handleStartAiCall = async (consent: 'granted' | 'declined') => {
     recordingConsentRef.current = consent;
-    webrtcManager.setRecordingConsent('not_requested');
+    webrtcManager.setRecordingConsent(consent);
     try {
       // Check microphone permission first
       const perm = await audioDeviceManager.checkMicrophonePermission();
@@ -1320,11 +1332,18 @@ export const CustomerDashboard: React.FC = () => {
       setActivePartner(null);
       setIsCallHeld(false);
 
-      await webrtcManager.getMicrophoneStream();
+      const micStream = await webrtcManager.getMicrophoneStream();
       voiceService.setLanguage(selectedLanguage);
 
       const newCallId = 'kaira_ai_call_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
       setCallId(newCallId);
+      webrtcManager.setCallId(newCallId, token || undefined);
+
+      // Persist consent and start dual-voice recording if granted
+      if (consent === 'granted') {
+        webrtcManager.startRecording(micStream);
+        void persistRecordingConsent(newCallId);
+      }
 
       const activeUser = user || (localStorage.getItem('kaira_user') ? JSON.parse(localStorage.getItem('kaira_user')!) : null);
       const socket = getSocket();
@@ -1376,22 +1395,22 @@ export const CustomerDashboard: React.FC = () => {
     setShowRecordingConsentModal(false);
     setPendingRecordingCallType(null);
     recordingConsentRef.current = consent;
-    webrtcManager.setRecordingConsent('not_requested');
+    webrtcManager.setRecordingConsent(consent);
     if (callType === 'ai') void handleStartAiCall(consent);
     if (callType === 'agent') void handleStartAgentCall(consent);
   };
 
   // 3. Cancel waiting in queue
-  const handleCancelQueue = () => {
+  const handleCancelQueue = async () => {
     if (callId) {
       const socket = getSocket();
       socket.emit('customer:cancel_queue', { callId });
     }
-    cleanupCall();
+    await cleanupCall();
   };
 
   // 4. End Call
-  const handleEndCall = () => {
+  const handleEndCall = async () => {
     if (callId) {
       transitionState('ENDED', 'Customer ended call');
       const socket = getSocket();
@@ -1401,11 +1420,11 @@ export const CustomerDashboard: React.FC = () => {
       setRatingSubmitted(false);
       setRatingCallId(callId);
     }
-    cleanupCall();
-    fetchHistory();
+    await cleanupCall();
+    await fetchHistory();
   };
 
-  const cleanupCall = () => {
+  const cleanupCall = async () => {
     if (queryWatchdogRef.current) {
       clearTimeout(queryWatchdogRef.current);
       queryWatchdogRef.current = null;
@@ -1431,7 +1450,7 @@ export const CustomerDashboard: React.FC = () => {
     voiceService.cancelSpeech();
     voiceService.stopListening();
     voiceService.stopAudioStreaming();
-    webrtcManager.endCall();
+    await webrtcManager.endCall();
     recordingConsentRef.current = 'not_requested';
     transitionState('IDLE', 'Call cleanup complete, reset to idle');
     setTimeout(fetchHistory, 600);

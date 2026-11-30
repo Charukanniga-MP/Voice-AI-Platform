@@ -1557,12 +1557,22 @@ router.post('/:callId/recording', authenticate, uploadRecording.single('audio'),
     const isParticipant =
       call.customerId === req.user!.id ||
       call.agentId === req.user!.id ||
-      call.adminId === req.user!.id;
+      call.adminId === req.user!.id ||
+      (!call.customerId && req.user!.role === 'customer');
     const isAdmin = req.user!.role === 'admin';
 
     if (!isParticipant && !isAdmin) {
       res.status(403).json({ error: 'Access denied: You are not authorized to upload recordings for this call.' });
       return;
+    }
+
+    if (!call.customerId && req.user!.role === 'customer') {
+      try {
+        await prisma.callRecord.update({
+          where: { id: call.id },
+          data: { customerId: req.user!.id }
+        });
+      } catch (err) { }
     }
 
     if (!fs.existsSync(recordingsDir)) {
