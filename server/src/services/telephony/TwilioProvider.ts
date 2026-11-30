@@ -38,7 +38,11 @@ export class TwilioTelephonyProvider implements ITelephonyProvider {
     const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
     const token = process.env.TWILIO_AUTH_TOKEN?.trim();
     const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
-    return !!(sid && token && callerId && sid.startsWith('AC') && !sid.includes('your_') && !token.includes('your_'));
+    const valid = !!(sid && token && callerId && sid.startsWith('AC') && !sid.includes('your_') && !token.includes('your_'));
+    if (valid && !this.twilioClient) {
+      this.initClient();
+    }
+    return valid;
   }
 
   public getStatus(): TelephonyProviderStatus {

@@ -56,7 +56,7 @@ export function validateTwilioWebhook(req: Request, res: Response, next: Functio
     const isValid = twilio.validateRequest(authToken, signature, fullUrl, params);
 
     if (!isValid) {
-      const externalBase = process.env.NGROK_URL || process.env.WEBHOOK_URL;
+      const externalBase = process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL;
       let validWithExternal = false;
       if (externalBase) {
         const altUrl = `${externalBase.replace(/\/$/, '')}${req.originalUrl}`;
@@ -567,7 +567,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
       const client = twilio(accountSid, authToken);
       const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
       const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
-      const publicBase = (process.env.NGROK_URL || process.env.WEBHOOK_URL || process.env.PUBLIC_URL || '').trim();
+      const publicBase = (process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL || '').trim();
       const externalBase = publicBase || `${protocol}://${host}`;
 
       if (externalBase.includes('localhost') || externalBase.includes('127.0.0.1')) {
@@ -625,7 +625,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
         message: `Outbound AI call initiated via Twilio (Call SID: ${twilioCall.sid}). Ringing customer mobile phone.`
       });
     } catch (twilioErr: any) {
-      console.error('[Outbound AI Call] Twilio dispatch error:', twilioErr);
+      console.error(`[Outbound AI Call] Twilio dispatch error (Code ${twilioErr?.code || 'N/A'}): ${twilioErr?.message || 'Call failed'}`);
 
       let userFriendlyError = twilioErr.message || 'Twilio call failed.';
       if (twilioErr.code === 21215) {
@@ -681,7 +681,7 @@ router.all('/twiml/outbound-stream', (req: Request, res: Response) => {
   const lang = (req.query.lang as string) || (req.body?.lang as string) || 'en';
   const name = (req.query.name as string) || (req.body?.name as string) || 'Customer';
 
-  const publicBase = (process.env.NGROK_URL || process.env.WEBHOOK_URL || process.env.PUBLIC_URL || '').trim();
+  const publicBase = (process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL || '').trim();
   let wsUrl = '';
   if (publicBase) {
     wsUrl = publicBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://').replace(/\/$/, '') + '/media-stream';

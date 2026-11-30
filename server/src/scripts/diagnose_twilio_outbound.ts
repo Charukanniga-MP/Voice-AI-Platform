@@ -16,14 +16,16 @@ async function diagnose() {
   const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
   const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
   const ngrokUrl = process.env.NGROK_URL?.trim();
+  const publicBaseUrl = process.env.PUBLIC_BASE_URL?.trim();
   const webhookUrl = process.env.WEBHOOK_URL?.trim() || process.env.PUBLIC_URL?.trim();
+  const publicTunnel = ngrokUrl || publicBaseUrl || webhookUrl;
 
   console.log('1. ENVIRONMENT CONFIGURATION:');
   console.log(`   TELEPHONY_PROVIDER:       ${telephonyProvider}`);
   console.log(`   TWILIO_ACCOUNT_SID:       ${accountSid ? (accountSid.slice(0, 6) + '...' + accountSid.slice(-4)) : 'MISSING / NOT SET'}`);
   console.log(`   TWILIO_AUTH_TOKEN:        ${authToken ? ('***' + authToken.slice(-4)) : 'MISSING / NOT SET'}`);
   console.log(`   TWILIO_CALLER_ID:         ${callerId || 'MISSING / NOT SET'}`);
-  console.log(`   PUBLIC WEBHOOK / NGROK:   ${ngrokUrl || webhookUrl || 'MISSING / NOT SET (will default to localhost:5000)'}`);
+  console.log(`   PUBLIC WEBHOOK / TUNNEL:  ${publicTunnel || 'MISSING / NOT SET (will default to localhost:5000)'}`);
   console.log(`   DEEPGRAM_API_KEY:         ${process.env.DEEPGRAM_API_KEY ? 'Configured' : 'MISSING (Live STT fallback active)'}`);
   console.log(`   ELEVENLABS_API_KEY:       ${process.env.ELEVENLABS_API_KEY ? 'Configured' : 'MISSING (Google TTS fallback active)'}`);
   console.log();
