@@ -374,14 +374,17 @@ class TelephonyService {
     }
 
     let mappedStatus = callRecord.status;
-    if (update.status === 'ringing') mappedStatus = 'ringing';
-    else if (update.status === 'active') mappedStatus = 'active';
+    if (update.status === 'initiated') mappedStatus = 'initiated';
+    else if (update.status === 'ringing') mappedStatus = 'ringing';
+    else if (update.status === 'active') mappedStatus = 'connected';
     else if (update.status === 'completed') mappedStatus = 'completed';
-    else if (['busy', 'no-answer', 'rejected', 'failed', 'cancelled'].includes(update.status)) {
-      mappedStatus = update.status === 'no-answer' ? 'missed' : 'rejected';
-    }
+    else if (update.status === 'busy') mappedStatus = 'busy';
+    else if (update.status === 'no-answer') mappedStatus = 'no-answer';
+    else if (update.status === 'failed') mappedStatus = 'failed';
+    else if (update.status === 'cancelled') mappedStatus = 'cancelled';
+    else if (update.status === 'rejected') mappedStatus = 'rejected';
 
-    const isTerminal = ['completed', 'rejected', 'missed'].includes(mappedStatus);
+    const isTerminal = ['completed', 'busy', 'no-answer', 'failed', 'cancelled', 'rejected', 'missed'].includes(mappedStatus);
     const duration = update.duration || callRecord.duration;
 
     const updated = await prisma.callRecord.update({
@@ -396,17 +399,18 @@ class TelephonyService {
     });
 
     if (io) {
-      io.to('role:agent').to('role:admin').emit('telephony:status_update', {
+      const statusPayload = {
         callId: updated.callId,
         providerCallSid: sidToMatch,
         status: mappedStatus,
         duration: updated.duration,
         failureReason: updated.failureReason
-      });
-      io.to('role:agent').to('role:admin').emit('call:status_changed', {
-        callId: updated.callId,
-        status: mappedStatus
-      });
+      };
+      io.to('role:agent').to('role:admin').emit('telephony:status_update', statusPayload);
+      io.to('role:agent').to('role:admin').emit('call:status_changed', statusPayload);
+      if (callRecord.customerId) {
+        io.to(`user:${callRecord.customerId}`).emit('call:status_changed', statusPayload);
+      }
     }
 
     if (mappedStatus === 'completed') {

@@ -25,7 +25,7 @@ export class TwilioTelephonyProvider implements ITelephonyProvider {
   private initClient() {
     const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
     const token = process.env.TWILIO_AUTH_TOKEN?.trim();
-    if (sid && token && sid.startsWith('AC')) {
+    if (sid && token && sid.startsWith('AC') && !sid.includes('your_') && !token.includes('your_')) {
       try {
         this.twilioClient = twilio(sid, token);
       } catch (err) {
@@ -37,17 +37,17 @@ export class TwilioTelephonyProvider implements ITelephonyProvider {
   public isConfigured(): boolean {
     const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
     const token = process.env.TWILIO_AUTH_TOKEN?.trim();
-    const callerId = process.env.TWILIO_CALLER_ID?.trim();
-    return !!(sid && token && callerId && sid.startsWith('AC'));
+    const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
+    return !!(sid && token && callerId && sid.startsWith('AC') && !sid.includes('your_') && !token.includes('your_'));
   }
 
   public getStatus(): TelephonyProviderStatus {
     const configured = this.isConfigured();
-    const callerId = process.env.TWILIO_CALLER_ID?.trim();
+    const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
 
-    let message = 'Twilio Voice is active and configured.';
+    let message = 'Twilio Programmable Voice is active and configured for outbound calling.';
     if (!configured) {
-      message = 'Twilio credentials or TWILIO_CALLER_ID missing in server/.env.';
+      message = 'Twilio credentials (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_CALLER_ID) missing in server/.env.';
     }
 
     return {
@@ -87,14 +87,14 @@ export class TwilioTelephonyProvider implements ITelephonyProvider {
       };
     }
 
-    const callerId = process.env.TWILIO_CALLER_ID;
+    const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
     if (!callerId) {
       return {
         success: false,
         providerCallId: '',
         providerName: this.name,
         status: 'failed',
-        error: 'TWILIO_CALLER_ID not configured in server/.env'
+        error: 'TWILIO_CALLER_ID or TWILIO_PHONE_NUMBER not configured in server/.env'
       };
     }
 

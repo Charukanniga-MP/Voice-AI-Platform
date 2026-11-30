@@ -83,13 +83,37 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
   // Active Call Monitor State
   const [activeCall, setActiveCall] = useState<{
     callId: string;
+    providerCallSid?: string;
     customerName: string;
     customerPhone: string;
     language: string;
-    status: 'initiated' | 'ringing' | 'connected' | 'completed' | 'failed' | 'taken_over' | string;
+    status: 'initiated' | 'ringing' | 'answered' | 'connected' | 'completed' | 'busy' | 'no-answer' | 'failed' | 'taken_over' | string;
     duration: number;
     transcripts: Array<{ id: string; sender: 'ai' | 'customer' | 'system'; senderName?: string; text: string; time: string }>;
   } | null>(null);
+
+  // Telephony Gateway Status
+  const [providerStatus, setProviderStatus] = useState<{
+    configured: boolean;
+    provider: string;
+    displayName: string;
+    callerId?: string;
+    message?: string;
+  } | null>(null);
+
+  const fetchProviderStatus = async () => {
+    try {
+      const res = await fetch('/api/telephony/status', {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setProviderStatus(data);
+      }
+    } catch {
+      // Graceful fallback
+    }
+  };
 
   // Call Logs & History State
   const [calls, setCalls] = useState<CallRecord[]>([]);
@@ -130,6 +154,7 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
 
   useEffect(() => {
     fetchCalls();
+    fetchProviderStatus();
   }, [authToken, filterDirection, filterStatus, filterCustomDate]);
 
   // Live Socket.IO Listeners for Call Lifecycle
@@ -142,12 +167,15 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
         setActiveCall(prev => {
           if (!prev || prev.callId !== data.callId) return prev;
           let mappedStatus = data.status || prev.status;
-          if (['active', 'in-progress', 'answered'].includes(mappedStatus)) {
+          if (['active', 'in-progress'].includes(mappedStatus)) {
             mappedStatus = 'connected';
-          } else if (['busy', 'no-answer', 'rejected', 'failed'].includes(mappedStatus)) {
-            mappedStatus = 'failed';
           }
-          return { ...prev, status: mappedStatus };
+          return {
+            ...prev,
+            status: mappedStatus,
+            providerCallSid: data.providerCallSid || prev.providerCallSid,
+            duration: data.duration !== undefined ? data.duration : prev.duration
+          };
         });
       }
       fetchCalls();
@@ -289,21 +317,22 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
 
       setDialerStatusMsg({
         type: 'success',
-        text: `Call initiated to ${val.maskedNumber || val.normalizedNumber}. (Call ID: ${data.callId})`
+        text: `Call initiated to ${val.maskedNumber || val.normalizedNumber} via Twilio${data.providerCallSid ? ` (SID: ${data.providerCallSid})` : ''}.`
       });
 
       setActiveCall({
         callId: data.callId,
+        providerCallSid: data.providerCallSid,
         customerName: customerName.trim() || 'Valued Customer',
         customerPhone: val.maskedNumber || val.normalizedNumber,
         language,
-        status: data.status || 'initiated',
+        status: data.status || 'ringing',
         duration: 0,
         transcripts: [
           {
             id: 'sys_1',
             sender: 'system',
-            text: `Dialing ${val.maskedNumber || val.normalizedNumber} via Twilio Media Streams...`,
+            text: `Dialing ${val.maskedNumber || val.normalizedNumber} via Twilio Calls REST API (SID: ${data.providerCallSid || data.callId})...`,
             time: new Date().toLocaleTimeString()
           }
         ]
@@ -505,6 +534,41 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Telephony Gateway Status Banner */}
+      {providerStatus && (
+        <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs transition-all ${providerStatus.configured
+          ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950 shadow-2xs'
+          : 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-2xs'
+          }`}>
+          <div className="flex items-start sm:items-center gap-3">
+            <div className={`p-2.5 rounded-xl shrink-0 ${providerStatus.configured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+              <Radio className={`w-4 h-4 ${providerStatus.configured ? 'text-emerald-600' : 'text-amber-600 animate-pulse'}`} />
+            </div>
+            <div>
+              <div className="font-extrabold flex flex-wrap items-center gap-2">
+                <span>Telephony Gateway: {providerStatus.displayName || 'Twilio Programmable Voice'}</span>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${providerStatus.configured
+                  ? 'bg-emerald-200 text-emerald-900 border border-emerald-300'
+                  : 'bg-amber-200 text-amber-900 border border-amber-300'
+                  }`}>
+                  {providerStatus.configured ? 'Live Carrier Calling Ready' : 'Twilio Credentials Required'}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-600 leading-relaxed">
+                {providerStatus.configured
+                  ? `Outbound Caller ID: ${providerStatus.callerId || 'Configured'} • Ready to dial customer phone numbers via Twilio.`
+                  : 'To place real phone calls to customers, configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_CALLER_ID in server/.env.'}
+              </p>
+            </div>
+          </div>
+          {providerStatus.callerId && (
+            <div className="font-mono font-bold text-xs bg-white px-3 py-1.5 rounded-xl border border-slate-200 text-slate-800 shrink-0 self-start sm:self-auto shadow-2xs">
+              Caller ID: {providerStatus.callerId}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* TAB 1: OUTBOUND DIALER & ACTIVE CALL MONITOR                              */}
@@ -720,16 +784,20 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                     <div className="flex items-center gap-2">
                       {/* Real-time Status Badge */}
                       <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border capitalize ${activeCall.status === 'initiated'
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
                         : activeCall.status === 'ringing'
                           ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse'
-                          : ['connected', 'active', 'in-progress'].includes(activeCall.status)
-                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                            : activeCall.status === 'taken_over'
-                              ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
-                              : activeCall.status === 'completed'
-                                ? 'bg-slate-500/20 text-slate-300 border-slate-500/40'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          : activeCall.status === 'answered'
+                            ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
+                            : ['connected', 'active', 'in-progress'].includes(activeCall.status)
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : activeCall.status === 'taken_over'
+                                ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                                : activeCall.status === 'completed'
+                                  ? 'bg-slate-500/20 text-slate-300 border-slate-500/40'
+                                  : activeCall.status === 'busy' || activeCall.status === 'no-answer'
+                                    ? 'bg-orange-500/20 text-orange-300 border-orange-500/40'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
                         }`}>
                         <span className={`w-2 h-2 rounded-full ${['connected', 'active', 'in-progress'].includes(activeCall.status)
                           ? 'bg-emerald-400 animate-ping'
@@ -738,11 +806,14 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                             : 'bg-current'
                           }`} />
                         {activeCall.status === 'initiated' && '● Initiated (Connecting Carrier...)'}
-                        {activeCall.status === 'ringing' && '🔔 Ringing (Alerting Handset...)'}
+                        {activeCall.status === 'ringing' && '🔔 Ringing (Alerting Customer Handset...)'}
+                        {activeCall.status === 'answered' && '🟢 Answered (Connecting Media Stream...)'}
                         {['connected', 'active', 'in-progress'].includes(activeCall.status) && '🟢 Connected (AI Speech Live)'}
                         {activeCall.status === 'taken_over' && '👤 Human Operator Active'}
                         {activeCall.status === 'completed' && '⚪ Completed'}
-                        {['failed', 'busy', 'no-answer'].includes(activeCall.status) && '🔴 Call Failed / Busy'}
+                        {activeCall.status === 'busy' && '🟠 Line Busy'}
+                        {activeCall.status === 'no-answer' && '🟠 No Answer'}
+                        {activeCall.status === 'failed' && '🔴 Call Failed'}
                       </span>
 
                       {/* Live Call Duration */}
@@ -750,6 +821,13 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                         <Clock className="w-3 h-3" />
                         {String(Math.floor(activeCall.duration / 60)).padStart(2, '0')}:{String(activeCall.duration % 60).padStart(2, '0')}
                       </span>
+
+                      {/* Twilio Call SID Badge */}
+                      {activeCall.providerCallSid && (
+                        <span className="font-mono text-[10px] text-indigo-300 bg-white/10 px-2.5 py-1 rounded-lg border border-white/20" title="Twilio Call SID">
+                          SID: {activeCall.providerCallSid}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 pt-1">
@@ -896,7 +974,8 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                 <option value="ringing">Ringing</option>
                 <option value="connected">Connected</option>
                 <option value="completed">Completed</option>
-                <option value="failed">Failed / Busy</option>
+                <option value="busy">Busy / No Answer</option>
+                <option value="failed">Failed</option>
               </select>
 
               {/* Date Preset Buttons */}
@@ -999,6 +1078,11 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                                   </button>
                                 )}
                               </div>
+                              {call.providerCallSid && (
+                                <div className="font-mono text-[9px] text-indigo-500 mt-0.5 select-all" title="Twilio Call SID">
+                                  SID: {call.providerCallSid}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </td>
@@ -1035,10 +1119,17 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                               ? 'bg-amber-50 text-amber-700 border-amber-200 animate-pulse'
                               : call.status === 'initiated'
                                 ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : 'bg-rose-50 text-rose-700 border-rose-200'
+                                : ['busy', 'no-answer'].includes(call.status)
+                                  ? 'bg-orange-50 text-orange-700 border-orange-200'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200'
                             }`}>
                             ● {call.status}
                           </span>
+                          {call.failureReason && (
+                            <div className="text-[10px] text-rose-600 font-normal mt-1 max-w-[170px] truncate" title={call.failureReason}>
+                              {call.failureReason}
+                            </div>
+                          )}
                         </td>
 
                         {/* Recording Link / Listen Button */}

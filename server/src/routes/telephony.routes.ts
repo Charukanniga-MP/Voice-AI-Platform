@@ -522,112 +522,153 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
     // 4. Dial customer via Twilio Calls REST API
     const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
     const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
-    const callerId = process.env.TWILIO_CALLER_ID?.trim();
+    const callerId = process.env.TWILIO_CALLER_ID?.trim() || process.env.TWILIO_PHONE_NUMBER?.trim();
 
-    let twilioCallSid = callId;
-    let callDispatched = false;
+    // Check Twilio credentials strictly - No mock or fake successful call simulation
+    if (!accountSid || !authToken || !callerId || accountSid.includes('your_') || authToken.includes('your_')) {
+      const missingConfigMsg = 'Twilio Voice credentials are not configured in server/.env. To place real telephone calls, please set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_CALLER_ID.';
+      console.warn(`[Outbound AI Call] Rejected call to ${maskedNumber}: ${missingConfigMsg}`);
 
-    if (accountSid && authToken && callerId && !accountSid.includes('your-') && !authToken.includes('your-')) {
-      try {
-        const client = twilio(accountSid, authToken);
-        const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-        const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
-        const externalBase = process.env.NGROK_URL || process.env.WEBHOOK_URL || `${protocol}://${host}`;
+      await prisma.callRecord.update({
+        where: { id: callRecord.id },
+        data: {
+          status: 'failed',
+          failureReason: missingConfigMsg,
+          endTime: new Date()
+        }
+      });
 
-        const twimlUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/twiml/outbound-stream?callId=${encodeURIComponent(callId)}&lang=${encodeURIComponent(callLang)}&name=${encodeURIComponent(customerName || 'Customer')}`;
-        const statusCallbackUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/status-callback`;
-
-        const twilioCall = await client.calls.create({
-          to: normalizedNumber,
-          from: callerId,
-          url: twimlUrl,
-          statusCallback: statusCallbackUrl,
-          statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
-          statusCallbackMethod: 'POST'
+      if (io) {
+        io.to('role:agent').to('role:admin').emit('call:status_changed', {
+          callId,
+          status: 'failed',
+          error: missingConfigMsg
         });
-
-        twilioCallSid = twilioCall.sid;
-        callDispatched = true;
-
-        await prisma.callRecord.update({
-          where: { id: callRecord.id },
-          data: { providerCallSid: twilioCall.sid, status: 'ringing' }
-        });
-
-        if (io) {
-          io.to('role:agent').to('role:admin').emit('call:status_changed', {
+        if (effectiveCustomerId) {
+          io.to(`user:${effectiveCustomerId}`).emit('call:status_changed', {
             callId,
-            status: 'ringing',
-            direction: 'outgoing',
-            type: 'ai_voice',
-            providerCallSid: twilioCall.sid
+            status: 'failed',
+            error: missingConfigMsg
           });
         }
-
-        console.log(`[Outbound AI Call] Dispatched Twilio call ${twilioCall.sid} to ${maskedNumber}`);
-      } catch (twilioErr: any) {
-        console.warn('[Outbound AI Call] Twilio dispatch warning:', twilioErr.message);
       }
-    } else {
-      console.log(`[Outbound AI Call] Running in simulation/dev mode for ${maskedNumber} (Twilio credentials unconfigured or test line).`);
-      // In simulation mode, transition from initiated -> ringing -> connected
-      setTimeout(async () => {
-        try {
-          await prisma.callRecord.update({
-            where: { id: callRecord.id },
-            data: { status: 'ringing' }
-          });
-          if (io) {
-            io.to('role:agent').to('role:admin').emit('call:status_changed', {
-              callId,
-              status: 'ringing',
-              direction: 'outgoing',
-              type: 'ai_voice'
-            });
-          }
-        } catch { }
-      }, 1500);
 
-      setTimeout(async () => {
-        try {
-          await prisma.callRecord.update({
-            where: { id: callRecord.id },
-            data: { status: 'connected' }
-          });
-          if (io) {
-            io.to('role:agent').to('role:admin').emit('call:status_changed', {
-              callId,
-              status: 'connected',
-              direction: 'outgoing',
-              type: 'ai_voice'
-            });
-            io.to('role:agent').to('role:admin').emit('call:transcript', {
-              callId,
-              sender: 'ai',
-              senderName: 'KAIRA AI Specialist',
-              text: callLang === 'ta'
-                ? `வணக்கம் ${customerName || 'வாடிக்கையாளர்'}, நான் கைரா (KAIRA) AI உதவியாளர். உங்களுக்கு இன்று எவ்வாறு உதவ முடியும்?`
-                : `Hello ${customerName || 'there'}, this is KAIRA AI Voice Specialist calling from Customer Support. How may I assist you today?`,
-              timestamp: new Date().toISOString()
-            });
-          }
-        } catch { }
-      }, 3500);
+      res.status(400).json({
+        success: false,
+        callId,
+        status: 'failed',
+        error: missingConfigMsg,
+        configured: false
+      });
+      return;
     }
 
-    res.json({
-      success: true,
-      callId,
-      providerCallSid: twilioCallSid,
-      customerPhone: maskedNumber,
-      customerName: callRecord.customerName,
-      status: 'ringing',
-      language: callLang,
-      dispatched: callDispatched,
-      message: callDispatched
-        ? `Outbound AI call initiated to ${maskedNumber} via Twilio.`
-        : `Outbound AI call registered for ${maskedNumber}. Ready for media stream connection.`
-    });
+    try {
+      const client = twilio(accountSid, authToken);
+      const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+      const publicBase = (process.env.NGROK_URL || process.env.WEBHOOK_URL || process.env.PUBLIC_URL || '').trim();
+      const externalBase = publicBase || `${protocol}://${host}`;
+
+      if (externalBase.includes('localhost') || externalBase.includes('127.0.0.1')) {
+        console.warn(`[Outbound AI Call] Webhook URL is localhost (${externalBase}). Note that Twilio cloud requires a public HTTPS tunnel (NGROK_URL) to deliver webhooks.`);
+      }
+
+      const twimlUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/twiml/outbound-stream?callId=${encodeURIComponent(callId)}&lang=${encodeURIComponent(callLang)}&name=${encodeURIComponent(effectiveCustomerName)}`;
+      const statusCallbackUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/status-callback`;
+
+      const twilioCall = await client.calls.create({
+        to: normalizedNumber,
+        from: callerId,
+        url: twimlUrl,
+        statusCallback: statusCallbackUrl,
+        statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
+        statusCallbackMethod: 'POST'
+      });
+
+      await prisma.callRecord.update({
+        where: { id: callRecord.id },
+        data: {
+          providerCallSid: twilioCall.sid,
+          status: 'ringing'
+        }
+      });
+
+      if (io) {
+        const ringingEvent = {
+          callId,
+          status: 'ringing',
+          direction: 'outgoing',
+          type: 'ai_voice',
+          providerCallSid: twilioCall.sid,
+          customerName: effectiveCustomerName,
+          customerPhone: maskedNumber,
+          language: callLang
+        };
+        io.to('role:agent').to('role:admin').emit('call:status_changed', ringingEvent);
+        if (effectiveCustomerId) {
+          io.to(`user:${effectiveCustomerId}`).emit('call:status_changed', ringingEvent);
+        }
+      }
+
+      console.log(`[Outbound AI Call] Dispatched Twilio call ${twilioCall.sid} to ${maskedNumber} (Caller ID: ${callerId})`);
+
+      res.json({
+        success: true,
+        callId,
+        providerCallSid: twilioCall.sid,
+        customerPhone: maskedNumber,
+        customerName: effectiveCustomerName,
+        status: 'ringing',
+        language: callLang,
+        dispatched: true,
+        message: `Outbound AI call initiated via Twilio (Call SID: ${twilioCall.sid}). Ringing customer mobile phone.`
+      });
+    } catch (twilioErr: any) {
+      console.error('[Outbound AI Call] Twilio dispatch error:', twilioErr);
+
+      let userFriendlyError = twilioErr.message || 'Twilio call failed.';
+      if (twilioErr.code === 21215) {
+        userFriendlyError = `Twilio Trial Limitation: Destination number ${maskedNumber} is not verified. In Twilio Trial accounts, verify this phone number in Twilio Console under Phone Numbers > Verified Caller IDs before calling.`;
+      } else if (twilioErr.code === 21210) {
+        userFriendlyError = `Twilio Geo-Permissions: Calling to country (${countryCode}) is disabled. Enable this destination country in Twilio Console > Voice > Settings > Geo Permissions.`;
+      } else if (twilioErr.code === 21212) {
+        userFriendlyError = `Twilio Caller ID Error: Configured caller ID ${callerId} is not a verified Twilio number on your account.`;
+      } else if (twilioErr.code === 20003) {
+        userFriendlyError = `Twilio Authentication Error: TWILIO_ACCOUNT_SID or TWILIO_AUTH_TOKEN is invalid.`;
+      } else if (twilioErr.code === 11200 || twilioErr.code === 21205) {
+        userFriendlyError = `Twilio Webhook Error: Webhook URL could not be retrieved by Twilio. Ensure NGROK_URL in server/.env is a live public HTTPS URL.`;
+      }
+
+      await prisma.callRecord.update({
+        where: { id: callRecord.id },
+        data: {
+          status: 'failed',
+          failureReason: userFriendlyError,
+          endTime: new Date()
+        }
+      });
+
+      if (io) {
+        const failEvent = {
+          callId,
+          status: 'failed',
+          error: userFriendlyError
+        };
+        io.to('role:agent').to('role:admin').emit('call:status_changed', failEvent);
+        if (effectiveCustomerId) {
+          io.to(`user:${effectiveCustomerId}`).emit('call:status_changed', failEvent);
+        }
+      }
+
+      res.status(400).json({
+        success: false,
+        callId,
+        status: 'failed',
+        error: userFriendlyError,
+        twilioCode: twilioErr.code
+      });
+    }
   } catch (err: any) {
     console.error('[Outbound AI Call Error]', err);
     res.status(500).json({ success: false, error: err.message || 'Failed to initiate outbound AI call.' });
@@ -640,9 +681,16 @@ router.all('/twiml/outbound-stream', (req: Request, res: Response) => {
   const lang = (req.query.lang as string) || (req.body?.lang as string) || 'en';
   const name = (req.query.name as string) || (req.body?.name as string) || 'Customer';
 
-  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
-  const proto = (req.headers['x-forwarded-proto'] as string) === 'https' ? 'wss' : 'ws';
-  const wsUrl = `${proto}://${host}/media-stream`;
+  const publicBase = (process.env.NGROK_URL || process.env.WEBHOOK_URL || process.env.PUBLIC_URL || '').trim();
+  let wsUrl = '';
+  if (publicBase) {
+    wsUrl = publicBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://').replace(/\/$/, '') + '/media-stream';
+  } else {
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+    const isHttps = (req.headers['x-forwarded-proto'] as string) === 'https' || req.secure;
+    const proto = isHttps ? 'wss' : 'ws';
+    wsUrl = `${proto}://${host}/media-stream`;
+  }
 
   const voiceResponse = new twilio.twiml.VoiceResponse();
   const connect = voiceResponse.connect();
