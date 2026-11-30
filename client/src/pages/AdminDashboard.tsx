@@ -31,6 +31,7 @@ import { LiveSentimentCard } from '../components/LiveSentimentCard.js';
 import { BiReportsSection } from '../components/BiReportsSection.js';
 import { DataRequestCenter } from '../components/DataRequestCenter.js';
 import { AIQualityObservabilitySection } from '../components/AIQualityObservabilitySection.js';
+import { validateIndianMobile, maskPhoneDisplay, AUTHORIZED_TEST_NUMBERS } from '../utils/phoneValidation.js';
 
 // Pure deduplication utility function
 function deduplicate<T>(items: T[], keyFn: (item: T) => string): T[] {
@@ -206,6 +207,21 @@ export const AdminDashboard: React.FC = () => {
   const [callSearch, setCallSearch] = useState('');
   const [loadingCalls, setLoadingCalls] = useState(false);
   const [selectedCallDetails, setSelectedCallDetails] = useState<CallRecord | null>(null);
+
+  // Outbound AI Phone Calling State (Twilio Media Streams + DeepSeek + Deepgram + ElevenLabs)
+  const [outboundCustomerName, setOutboundCustomerName] = useState('');
+  const [outboundCustomerPhone, setOutboundCustomerPhone] = useState('');
+  const [outboundLanguage, setOutboundLanguage] = useState<'en' | 'ta'>('en');
+  const [isDispatchingAiCall, setIsDispatchingAiCall] = useState(false);
+  const [outboundAiStatusMsg, setOutboundAiStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [activeOutboundAiCall, setActiveOutboundAiCall] = useState<{
+    callId: string;
+    customerName: string;
+    customerPhone: string;
+    language: string;
+    status: string;
+    transcripts: Array<{ id: string; sender: string; senderName?: string; text: string; time: string }>;
+  } | null>(null);
 
   // Section E: Transfer Management State
   const [allTransfers, setAllTransfers] = useState<CallTransferRequest[]>([]);
@@ -888,15 +904,37 @@ export const AdminDashboard: React.FC = () => {
       }
     };
 
-    // Live speech transcript relay (Customer <-> Admin) with real-time deduplication
+    // Live speech transcript relay (Customer <-> Admin <-> AI) with real-time deduplication
     const handleLiveTranscript = (data: {
       sender: any;
-      senderName: string;
+      senderName?: string;
       text: string;
       translation?: string;
       language?: string;
       timestamp?: string;
+      callId?: string;
     }) => {
+      if (!data || !data.text) return;
+      setActiveOutboundAiCall(prev => {
+        if (!prev) return null;
+        if (data.callId && data.callId !== prev.callId) return prev;
+        const isDup = prev.transcripts.some(t => t.text === data.text && t.sender === data.sender);
+        if (isDup) return prev;
+        return {
+          ...prev,
+          transcripts: [
+            ...prev.transcripts,
+            {
+              id: 'tr_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+              sender: data.sender,
+              senderName: data.senderName,
+              text: data.text,
+              time: new Date().toLocaleTimeString()
+            }
+          ]
+        };
+      });
+
       setTranscripts(prev => {
         const isDuplicate = prev.some(t =>
           t.sender === data.sender &&
@@ -909,7 +947,7 @@ export const AdminDashboard: React.FC = () => {
           {
             id: 'tr_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
             sender: data.sender,
-            senderName: data.senderName,
+            senderName: data.senderName || 'Participant',
             text: data.text,
             translation: data.translation,
             language: data.language,
@@ -953,15 +991,48 @@ export const AdminDashboard: React.FC = () => {
       fetchStats();
     };
 
-    const handleStatusChanged = () => {
+    const handleStatusChanged = (data?: any) => {
       fetchStats();
+      if (data?.callId) {
+        setActiveOutboundAiCall(prev => {
+          if (!prev || prev.callId !== data.callId) return prev;
+          return {
+            ...prev,
+            status: data.status || prev.status
+          };
+        });
+      }
       if (activeSection === 'calls') {
         fetchCalls();
         fetchLowRatingFeedback();
       }
     };
 
+    const handleBargeIn = (data: any) => {
+      if (data?.callId) {
+        setActiveOutboundAiCall(prev => {
+          if (!prev || prev.callId !== data.callId) return prev;
+          return {
+            ...prev,
+            transcripts: [
+              ...prev.transcripts,
+              {
+                id: 'barge_' + Date.now(),
+                sender: 'system',
+                senderName: 'System',
+                text: '⚡ Customer spoke: AI speech paused instantly (Barge-in active)',
+                time: new Date().toLocaleTimeString()
+              }
+            ]
+          };
+        });
+      }
+    };
+
     const handleCallEnded = (data: any) => {
+      if (data?.callId && activeOutboundAiCall?.callId === data.callId) {
+        setActiveOutboundAiCall(prev => prev ? { ...prev, status: 'completed' } : null);
+      }
       if (activeCall && (!data?.callId || activeCall.callId === data.callId)) {
         handleEndAdminCall(false);
       } else if (activeTransferredCall && (!data?.callId || activeTransferredCall.callId === data.callId)) {
@@ -977,9 +1048,12 @@ export const AdminDashboard: React.FC = () => {
     socket.on('admin:incoming_call', handleIncomingCall);
     socket.on('admin:call_missed', handleCallMissed);
     socket.on('call:live_transcript', handleLiveTranscript);
+    socket.on('call:transcript', handleLiveTranscript);
     socket.on('transfer:incoming', handleIncomingTransfer);
     socket.on('transfer:status_updated', handleTransferUpdated);
     socket.on('call:status_changed', handleStatusChanged);
+    socket.on('telephony:status_update', handleStatusChanged);
+    socket.on('call:barge_in', handleBargeIn);
     socket.on('call:ended', handleCallEnded);
     socket.on('call:sentiment_update', handleSentimentUpdate);
     const handleCopilotRecommendation = (data: any) => {
@@ -1009,9 +1083,12 @@ export const AdminDashboard: React.FC = () => {
       socket.off('admin:incoming_call', handleIncomingCall);
       socket.off('admin:call_missed', handleCallMissed);
       socket.off('call:live_transcript', handleLiveTranscript);
+      socket.off('call:transcript', handleLiveTranscript);
       socket.off('transfer:incoming', handleIncomingTransfer);
       socket.off('transfer:status_updated', handleTransferUpdated);
       socket.off('call:status_changed', handleStatusChanged);
+      socket.off('telephony:status_update', handleStatusChanged);
+      socket.off('call:barge_in', handleBargeIn);
       socket.off('call:ended', handleCallEnded);
       socket.off('call:sentiment_update', handleSentimentUpdate);
       socket.off('call:copilot_recommendation', handleCopilotRecommendation);
@@ -1137,6 +1214,108 @@ export const AdminDashboard: React.FC = () => {
   const handleAcceptTransfer = handleAcceptAdminCall;
   const handleRejectTransfer = handleRejectAdminCall;
   const handleEndTransferredCall = () => handleEndAdminCall(true);
+
+  // Outbound AI Phone Calling Handlers (Twilio Media Streams + DeepSeek LLM)
+  const handleInitiateOutboundAiCall = async () => {
+    if (!outboundCustomerPhone.trim()) {
+      setOutboundAiStatusMsg({ type: 'error', text: 'Please enter an Indian mobile phone number.' });
+      return;
+    }
+    const val = validateIndianMobile(outboundCustomerPhone);
+    if (!val.isValid || !val.normalizedNumber) {
+      setOutboundAiStatusMsg({ type: 'error', text: val.error || 'Invalid 10-digit Indian phone number.' });
+      return;
+    }
+
+    setIsDispatchingAiCall(true);
+    setOutboundAiStatusMsg(null);
+
+    try {
+      const res = await fetch('/api/telephony/outbound-ai-call', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          customerName: outboundCustomerName.trim() || 'Valued Customer',
+          customerPhone: val.normalizedNumber,
+          language: outboundLanguage
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to dispatch outbound AI phone call.');
+      }
+
+      setOutboundAiStatusMsg({
+        type: 'success',
+        text: `✅ ${data.message || 'Outbound AI call initiated.'} (Call ID: ${data.callId})`
+      });
+
+      setActiveOutboundAiCall({
+        callId: data.callId,
+        customerName: outboundCustomerName.trim() || 'Valued Customer',
+        customerPhone: val.maskedNumber || val.normalizedNumber,
+        language: outboundLanguage,
+        status: data.status || 'ringing',
+        transcripts: [
+          { id: 'sys_1', sender: 'system', senderName: 'System', text: `Call initiated to ${val.maskedNumber || val.normalizedNumber} via Twilio Media Streams. Waiting for answer...`, time: new Date().toLocaleTimeString() }
+        ]
+      });
+
+      fetchCalls();
+      fetchStats();
+    } catch (err: any) {
+      setOutboundAiStatusMsg({ type: 'error', text: err.message || 'Error initiating outbound AI call.' });
+    } finally {
+      setIsDispatchingAiCall(false);
+    }
+  };
+
+  const handleAdminTakeoverCall = async (callId: string) => {
+    try {
+      const res = await fetch('/api/telephony/takeover-call', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ callId })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to take over call');
+
+      setActiveOutboundAiCall(prev => prev && prev.callId === callId ? {
+        ...prev,
+        status: 'taken_over',
+        transcripts: [...prev.transcripts, { id: 'takeover_' + Date.now(), sender: 'system', senderName: 'System', text: 'Human Admin took over call. AI autonomous mode paused.', time: new Date().toLocaleTimeString() }]
+      } : prev);
+      alert('You have taken over this call. AI autonomous responses are paused.');
+    } catch (err: any) {
+      alert(err.message || 'Error taking over call');
+    }
+  };
+
+  const handleAdminTerminateAiCall = async (callId: string) => {
+    try {
+      await fetch('/api/telephony/terminate-call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ callId })
+      });
+      setActiveOutboundAiCall(prev => prev && prev.callId === callId ? {
+        ...prev,
+        status: 'completed',
+        transcripts: [...prev.transcripts, { id: 'term_' + Date.now(), sender: 'system', senderName: 'System', text: 'Call terminated by Admin.', time: new Date().toLocaleTimeString() }]
+      } : prev);
+      fetchCalls();
+      fetchStats();
+    } catch (err: any) {
+      alert(err.message || 'Error ending call');
+    }
+  };
 
   // Send typed message from Admin to Customer
   const handleSendAdminMessage = (e?: React.FormEvent) => {
@@ -2716,6 +2895,204 @@ export const AdminDashboard: React.FC = () => {
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Outbound AI Phone Calling Console (Twilio Media Streams + DeepSeek LLM + Deepgram + ElevenLabs) */}
+            <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-purple-950 text-white rounded-3xl p-6 shadow-xl border border-indigo-800/40 space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-indigo-800/50 pb-5">
+                <div className="flex items-center gap-3">
+                  <div className="p-3 bg-purple-500/20 text-purple-400 rounded-2xl border border-purple-500/30">
+                    <Sparkles className="w-6 h-6 animate-pulse" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-bold text-white flex items-center gap-2">
+                      Outbound AI Voice Calling Console
+                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/30 text-purple-200 border border-purple-400/30">
+                        DeepSeek + Deepgram + ElevenLabs
+                      </span>
+                    </h2>
+                    <p className="text-xs text-indigo-200/70 mt-0.5">
+                      Initiate autonomous, bidirectional telephone calls to customers with real-time speech streaming, barge-in detection, and knowledge base grounding.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                    Media Streams Ready (8kHz μ-law)
+                  </span>
+                </div>
+              </div>
+
+              {/* Quick Select Allowlist Numbers for Testing */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-indigo-200/80 font-bold uppercase tracking-wider text-[10px] flex items-center gap-1">
+                    <Radio className="w-3.5 h-3.5 text-purple-400" /> Authorized Demonstration Test Numbers (Click to Load)
+                  </span>
+                  <span className="text-indigo-300/60 text-[11px]">Allowlist verification</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
+                  {AUTHORIZED_TEST_NUMBERS.map((n, idx) => {
+                    const isSelected = outboundCustomerPhone.includes(n.raw);
+                    return (
+                      <button
+                        key={n.raw}
+                        type="button"
+                        onClick={() => {
+                          setOutboundCustomerPhone(n.raw);
+                          setOutboundCustomerName(`Test Customer ${idx + 1}`);
+                        }}
+                        className={`p-2 rounded-xl text-left text-xs transition border cursor-pointer ${isSelected
+                          ? 'bg-purple-600 border-purple-400 text-white shadow-sm'
+                          : 'bg-white/5 hover:bg-white/10 border-white/10 text-indigo-100'
+                          }`}
+                      >
+                        <div className="text-[10px] uppercase font-bold text-indigo-300">Line {idx + 1}</div>
+                        <div className="font-mono font-bold">{n.raw.slice(0, 5)} {n.raw.slice(5)}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Form Input Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-bold text-indigo-200 uppercase tracking-wider mb-1">
+                    Customer Name
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Mentor or Customer"
+                    value={outboundCustomerName}
+                    onChange={(e) => setOutboundCustomerName(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white/10 border border-white/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-400 text-white placeholder-indigo-300/50"
+                  />
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] font-bold text-indigo-200 uppercase tracking-wider mb-1">
+                    Indian Mobile Number (+91)
+                  </label>
+                  <input
+                    type="tel"
+                    placeholder="e.g. 6382472844 or +916382472844"
+                    value={outboundCustomerPhone}
+                    onChange={(e) => setOutboundCustomerPhone(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white/10 border border-white/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-400 text-white font-mono font-semibold placeholder-indigo-300/50"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-indigo-200 uppercase tracking-wider mb-1">
+                    Language
+                  </label>
+                  <select
+                    value={outboundLanguage}
+                    onChange={(e) => setOutboundLanguage(e.target.value as 'en' | 'ta')}
+                    className="w-full px-3 py-2 text-xs bg-slate-900 border border-white/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-400 text-white font-semibold"
+                  >
+                    <option value="en">🇬🇧 English</option>
+                    <option value="ta">🇮🇳 தமிழ் (Tamil)</option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <button
+                    type="button"
+                    onClick={handleInitiateOutboundAiCall}
+                    disabled={!outboundCustomerPhone.trim() || isDispatchingAiCall}
+                    className="w-full flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-40 transition-all shadow-md cursor-pointer"
+                  >
+                    <PhoneOutgoing className="w-4 h-4" />
+                    {isDispatchingAiCall ? 'Initiating...' : 'Launch Outbound AI Call'}
+                  </button>
+                </div>
+              </div>
+
+              {outboundAiStatusMsg && (
+                <div className={`p-3 rounded-xl text-xs font-medium border ${outboundAiStatusMsg.type === 'success'
+                  ? 'bg-emerald-900/40 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-900/40 border-rose-500/40 text-rose-200'
+                  }`}>
+                  {outboundAiStatusMsg.text}
+                </div>
+              )}
+
+              {/* Active Outbound Call Monitor in Admin View */}
+              {activeOutboundAiCall && (
+                <div className="bg-black/30 rounded-2xl p-4 border border-indigo-700/50 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border capitalize ${activeOutboundAiCall.status === 'ringing'
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        : activeOutboundAiCall.status === 'in-progress' || activeOutboundAiCall.status === 'answered'
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : activeOutboundAiCall.status === 'taken_over'
+                            ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                            : 'bg-slate-500/20 text-slate-300 border-slate-500/40'
+                        }`}>
+                        ● {activeOutboundAiCall.status}
+                      </span>
+                      <span className="font-bold text-sm text-white">{activeOutboundAiCall.customerName}</span>
+                      <span className="font-mono text-xs text-indigo-300">({activeOutboundAiCall.customerPhone})</span>
+                      <span className="text-[11px] text-purple-300 font-semibold">
+                        [{activeOutboundAiCall.language === 'ta' ? 'தமிழ்' : 'English'}]
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {activeOutboundAiCall.status !== 'completed' && activeOutboundAiCall.status !== 'taken_over' && (
+                        <button
+                          type="button"
+                          onClick={() => handleAdminTakeoverCall(activeOutboundAiCall.callId)}
+                          className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                        >
+                          <Headphones className="w-3.5 h-3.5" />
+                          Take Over Call
+                        </button>
+                      )}
+                      {activeOutboundAiCall.status !== 'completed' && (
+                        <button
+                          type="button"
+                          onClick={() => handleAdminTerminateAiCall(activeOutboundAiCall.callId)}
+                          className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                        >
+                          <PhoneOff className="w-3.5 h-3.5" />
+                          End Call
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Transcript Scroll Area */}
+                  <div className="bg-slate-950/80 rounded-xl p-3 max-h-48 overflow-y-auto space-y-2 border border-white/5 text-xs">
+                    {activeOutboundAiCall.transcripts.length === 0 ? (
+                      <p className="text-slate-400 text-center py-4 italic">Waiting for customer to speak...</p>
+                    ) : (
+                      activeOutboundAiCall.transcripts.map((t) => (
+                        <div key={t.id} className={`flex flex-col ${t.sender === 'ai' ? 'items-start' : t.sender === 'customer' ? 'items-end' : 'items-center'}`}>
+                          {t.sender === 'system' ? (
+                            <span className="text-[11px] text-indigo-300/80 italic">{t.text}</span>
+                          ) : (
+                            <div className={`p-2.5 rounded-xl max-w-[85%] ${t.sender === 'ai'
+                              ? 'bg-purple-900/60 border border-purple-500/30 text-purple-100'
+                              : 'bg-indigo-900/60 border border-indigo-500/30 text-indigo-100'
+                              }`}>
+                              <span className="text-[10px] uppercase font-bold text-indigo-300 block mb-0.5">
+                                {t.sender === 'ai' ? 'KAIRA AI Specialist' : activeOutboundAiCall.customerName} • {t.time}
+                              </span>
+                              <p className="leading-relaxed">{t.text}</p>
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Search Bar */}

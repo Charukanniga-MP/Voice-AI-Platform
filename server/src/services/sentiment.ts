@@ -1,3 +1,4 @@
+
 import { prisma } from '../db.js';
 
 export type SentimentCategory = 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL' | 'FRUSTRATED' | 'CONFUSED' | 'URGENT';
@@ -540,7 +541,7 @@ export class SentimentAnalysisService {
    */
   public async finalizeCall(callId: string): Promise<CallSentimentSummary | null> {
     const state = activeCallStates.get(callId);
-    
+
     // Look up call in DB
     const call = await prisma.callRecord.findUnique({
       where: { callId },
@@ -557,10 +558,10 @@ export class SentimentAnalysisService {
     // Use in-memory history or DB records
     const records = call.sentimentRecords.length > 0
       ? call.sentimentRecords.map(r => ({
-          sentiment: r.sentiment as SentimentCategory,
-          score: r.confidenceScore,
-          text: r.triggerText || ''
-        }))
+        sentiment: r.sentiment as SentimentCategory,
+        score: r.confidenceScore,
+        text: r.triggerText || ''
+      }))
       : state?.history || [];
 
     const breakdown = {

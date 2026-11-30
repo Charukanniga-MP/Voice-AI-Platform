@@ -44,6 +44,7 @@ import notificationRoutes from './routes/notification.routes.js';
 import aiEvaluationRoutes from './routes/aiEvaluation.routes.js';
 import { initSocketServer } from './services/socket.js';
 import { notificationService } from './services/notification.service.js';
+import { telephonyMediaStreamService } from './services/telephonyMediaStream.service.js';
 import { initBiScheduler } from './services/biScheduler.js';
 import { initRetentionScheduler } from './services/retention.service.js';
 import { knowledgeService } from './services/knowledge.js';
@@ -314,6 +315,7 @@ process.on('unhandledRejection', (reason: any) => {
 // Initialize Socket.io events and signaling
 initSocketServer(io);
 notificationService.setSocketServer(io);
+telephonyMediaStreamService.attachMediaStreamServer(server, io);
 
 const PORT = env.PORT || 5000;
 

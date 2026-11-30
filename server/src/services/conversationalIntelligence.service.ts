@@ -74,6 +74,7 @@ export interface ConversationalTurnResponse {
 
 export class ConversationalIntelligenceService {
   private openai: OpenAI | null = null;
+  private deepseek: OpenAI | null = null;
   private geminiApiKey: string | null = null;
   public isQuotaExhausted: boolean = false;
 
@@ -91,7 +92,21 @@ export class ConversationalIntelligenceService {
       }
     }
 
-    // 2. Initialize Google Gemini API key
+    // 2. Initialize DeepSeek LLM client if DEEPSEEK_API_KEY is configured
+    const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
+    if (deepseekKey && !deepseekKey.includes('your-') && !deepseekKey.includes('replace-')) {
+      try {
+        this.deepseek = new OpenAI({
+          apiKey: deepseekKey,
+          baseURL: 'https://api.deepseek.com'
+        });
+        console.log('✓ [ConversationalAI] DeepSeek LLM reasoning client initialized.');
+      } catch (err) {
+        console.warn('[ConversationalAI] DeepSeek init skipped:', err);
+      }
+    }
+
+    // 3. Initialize Google Gemini API key
     const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
     if (geminiKey && !geminiKey.includes('your-') && !geminiKey.includes('replace-')) {
       this.geminiApiKey = geminiKey;
@@ -552,7 +567,35 @@ STRICT CONVERSATIONAL GUIDELINES:
       text: h.content || h.text || ''
     })).filter(h => h.text);
 
-    // 1. Try Google Gemini REST API
+    // 1. Try DeepSeek LLM Reasoning if configured
+    if (this.deepseek) {
+      try {
+        const messages: any[] = [
+          { role: 'system', content: systemPrompt },
+          ...(callHistory || []).slice(-4).map((h: any) => ({
+            role: (h.role || (h.sender === 'customer' ? 'user' : 'assistant')) === 'user' ? 'user' : 'assistant',
+            content: h.content || h.text || ''
+          })),
+          { role: 'user', content: query }
+        ];
+
+        const completion = await this.deepseek.chat.completions.create({
+          model: 'deepseek-chat',
+          messages,
+          temperature: 0.25,
+          max_tokens: 90
+        });
+
+        const reply = completion.choices[0]?.message?.content?.trim();
+        if (reply && reply.length > 3) {
+          return reply.replace(/\n+/g, ' ');
+        }
+      } catch (deepseekErr) {
+        console.warn('[ConversationalAI] DeepSeek API error, falling back to next provider:', deepseekErr);
+      }
+    }
+
+    // 2. Try Google Gemini REST API
     if (this.geminiApiKey) {
       try {
         const contents = [

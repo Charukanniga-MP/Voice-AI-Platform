@@ -6,6 +6,7 @@ import { authenticate, requireRole } from '../middleware/auth.js';
 import { prisma } from '../db.js';
 import { callIntelligenceService } from '../services/callIntelligence.js';
 import { telephonyLimiter } from '../middleware/rateLimiter.js';
+import { telephonyMediaStreamService } from '../services/telephonyMediaStream.service.js';
 import {
   validateAndNormalizeIndianPhone,
   maskPhoneNumber,
@@ -448,6 +449,214 @@ router.post('/ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'a
   } catch (err: any) {
     console.error('[AI Telephony Call Error]', err);
     res.status(500).json({ error: err.message || 'Failed to initiate outbound AI phone call.' });
+  }
+});
+
+// 4A-1. Dedicated High-Performance Outbound AI Calling API with Twilio Bidirectional Media Streams
+router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'admin']), async (req: Request, res: Response) => {
+  try {
+    const { customerId, customerName, customerPhone, language } = req.body;
+    if (!customerPhone) {
+      res.status(400).json({ success: false, error: 'Customer phone number is required.' });
+      return;
+    }
+
+    // 1. Validate and normalize Indian mobile phone number
+    const validation = validateAndNormalizeIndianPhone(customerPhone);
+    if (!validation.isValid || !validation.normalizedNumber) {
+      res.status(400).json({ success: false, error: validation.error || 'Invalid Indian mobile phone number.' });
+      return;
+    }
+
+    const normalizedNumber = validation.normalizedNumber;
+    const maskedNumber = validation.maskedNumber || maskPhoneNumber(normalizedNumber);
+
+    // 2. Allowlist check if enabled
+    const enforceAllowlist = process.env.TELEPHONY_ENFORCE_ALLOWLIST === 'true';
+    if (enforceAllowlist && !isNumberInTestAllowlist(normalizedNumber)) {
+      res.status(403).json({
+        success: false,
+        error: `Safety Guard: Phone ${maskedNumber} is not in the authorized test allowlist. Authorized numbers: ${AUTHORIZED_TEST_NUMBERS.map(n => maskPhoneNumber(n)).join(', ')}`
+      });
+      return;
+    }
+
+    const callLang = language === 'ta' ? 'ta' : 'en';
+    const callId = 'pstn_ai_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+
+    // 3. Create CallRecord in Database
+    const callRecord = await prisma.callRecord.create({
+      data: {
+        callId,
+        providerCallSid: callId,
+        customerId: customerId || null,
+        customerName: customerName || `Customer (${maskedNumber})`,
+        customerPhone: normalizedNumber,
+        agentId: req.user!.id,
+        agentName: req.user!.name,
+        type: 'ai_voice',
+        direction: 'outgoing',
+        status: 'ringing',
+        language: callLang,
+        startTime: new Date(),
+        providerName: 'twilio'
+      }
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('role:agent').to('role:admin').emit('call:status_changed', {
+        callId,
+        status: 'ringing',
+        direction: 'outgoing',
+        type: 'ai_voice',
+        customerName: callRecord.customerName,
+        customerPhone: maskedNumber,
+        language: callLang
+      });
+    }
+
+    // 4. Dial customer via Twilio Calls REST API
+    const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
+    const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
+    const callerId = process.env.TWILIO_CALLER_ID?.trim();
+
+    let twilioCallSid = callId;
+    let callDispatched = false;
+
+    if (accountSid && authToken && callerId && !accountSid.includes('your-') && !authToken.includes('your-')) {
+      try {
+        const client = twilio(accountSid, authToken);
+        const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+        const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+        const externalBase = process.env.NGROK_URL || process.env.WEBHOOK_URL || `${protocol}://${host}`;
+
+        const twimlUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/twiml/outbound-stream?callId=${encodeURIComponent(callId)}&lang=${encodeURIComponent(callLang)}&name=${encodeURIComponent(customerName || 'Customer')}`;
+        const statusCallbackUrl = `${externalBase.replace(/\/$/, '')}/api/telephony/status-callback`;
+
+        const twilioCall = await client.calls.create({
+          to: normalizedNumber,
+          from: callerId,
+          url: twimlUrl,
+          statusCallback: statusCallbackUrl,
+          statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
+          statusCallbackMethod: 'POST'
+        });
+
+        twilioCallSid = twilioCall.sid;
+        callDispatched = true;
+
+        await prisma.callRecord.update({
+          where: { id: callRecord.id },
+          data: { providerCallSid: twilioCall.sid }
+        });
+
+        console.log(`[Outbound AI Call] Dispatched Twilio call ${twilioCall.sid} to ${maskedNumber}`);
+      } catch (twilioErr: any) {
+        console.warn('[Outbound AI Call] Twilio dispatch warning:', twilioErr.message);
+      }
+    } else {
+      console.log(`[Outbound AI Call] Running in simulation/dev mode for ${maskedNumber} (Twilio credentials unconfigured or test line).`);
+    }
+
+    res.json({
+      success: true,
+      callId,
+      providerCallSid: twilioCallSid,
+      customerPhone: maskedNumber,
+      customerName: callRecord.customerName,
+      status: 'ringing',
+      language: callLang,
+      dispatched: callDispatched,
+      message: callDispatched
+        ? `Outbound AI call initiated to ${maskedNumber} via Twilio.`
+        : `Outbound AI call registered for ${maskedNumber}. Ready for media stream connection.`
+    });
+  } catch (err: any) {
+    console.error('[Outbound AI Call Error]', err);
+    res.status(500).json({ success: false, error: err.message || 'Failed to initiate outbound AI call.' });
+  }
+});
+
+// 4A-2. Twilio TwiML Outbound Stream Generator (<Connect><Stream>)
+router.all('/twiml/outbound-stream', (req: Request, res: Response) => {
+  const callId = (req.query.callId as string) || (req.body?.callId as string) || `pstn_${Date.now()}`;
+  const lang = (req.query.lang as string) || (req.body?.lang as string) || 'en';
+  const name = (req.query.name as string) || (req.body?.name as string) || 'Customer';
+
+  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+  const proto = (req.headers['x-forwarded-proto'] as string) === 'https' ? 'wss' : 'ws';
+  const wsUrl = `${proto}://${host}/media-stream`;
+
+  const voiceResponse = new twilio.twiml.VoiceResponse();
+  const connect = voiceResponse.connect();
+  const stream = connect.stream({
+    url: wsUrl
+  });
+
+  stream.parameter({ name: 'callId', value: callId });
+  stream.parameter({ name: 'language', value: lang });
+  stream.parameter({ name: 'customerName', value: name });
+
+  res.type('text/xml');
+  res.send(voiceResponse.toString());
+});
+
+// 4A-3. Live Human Agent Takeover Endpoint
+router.post('/takeover-call', authenticate, requireRole(['agent', 'admin']), async (req: Request, res: Response) => {
+  try {
+    const { callId } = req.body;
+    if (!callId) {
+      res.status(400).json({ success: false, error: 'Call ID is required.' });
+      return;
+    }
+
+    const callRecord = await prisma.callRecord.findFirst({
+      where: {
+        OR: [
+          { callId },
+          { providerCallSid: callId }
+        ]
+      }
+    });
+
+    if (!callRecord) {
+      res.status(404).json({ success: false, error: 'Call record not found.' });
+      return;
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('role:agent').to('role:admin').emit('call:ai_silenced', {
+        callId: callRecord.callId,
+        speakerType: 'human_specialist',
+        adminName: req.user!.name
+      });
+      io.to('role:agent').to('role:admin').emit('telephony:agent_takeover', {
+        callId: callRecord.callId,
+        agentId: req.user!.id,
+        agentName: req.user!.name
+      });
+    }
+
+    await prisma.callTranscript.create({
+      data: {
+        callRecordId: callRecord.id,
+        sender: 'system',
+        senderName: 'System',
+        text: `Human specialist ${req.user!.name} took over the call.`
+      }
+    });
+
+    // Pause autonomous AI in active media stream session
+    telephonyMediaStreamService.takeoverCall(callRecord.callId, req.user!.id);
+
+    res.json({
+      success: true,
+      message: `Call ${callRecord.callId} taken over by ${req.user!.name}.`
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Failed to take over call.' });
   }
 });
 

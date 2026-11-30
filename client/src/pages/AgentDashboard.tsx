@@ -20,7 +20,7 @@ import {
   PhoneCall, PhoneOutgoing, PhoneOff, Mic, MicOff, Grid3X3, MoreHorizontal,
   Volume2, VolumeX, Clock, Search, BookOpen,
   Smartphone, AlertCircle, CheckCircle2, Radio, Info,
-  Globe, Sparkles, MessageSquare, Pause, Play, Send, Copy, Users, Settings, ListTodo,
+  Globe, Sparkles, MessageSquare, Pause, Play, Send, Copy, Users, Settings, ListTodo, Headphones,
   HeartPulse, Flame, Mail, Phone, ShieldAlert, RefreshCw, ArrowRight, Lightbulb, AlertTriangle,
   ThumbsUp, ThumbsDown, FileText, ExternalLink, ShieldCheck, Check, X, XCircle
 } from 'lucide-react';
@@ -130,6 +130,7 @@ export const AgentDashboard: React.FC = () => {
     customerId?: string;
     preferredLanguage?: string;
     isIncomingSupport?: boolean;
+    isAiCall?: boolean;
     state: TelephonyCallState | 'ringing' | 'connected' | 'on_hold';
     statusText: string;
   } | null>(null);
@@ -189,6 +190,7 @@ export const AgentDashboard: React.FC = () => {
   const [manualName, setManualName] = useState('');
   const [manualPhone, setManualPhone] = useState('');
   const [countryCode, setCountryCode] = useState('+91');
+  const [outboundAiLang, setOutboundAiLang] = useState<'en' | 'ta'>('en');
   const [showCallConfirmModal, setShowCallConfirmModal] = useState(false);
   const [pendingCall, setPendingCall] = useState<{ name: string; phone: string; customerId?: string } | null>(null);
   const [consentAcknowledged, setConsentAcknowledged] = useState(false);
@@ -311,14 +313,15 @@ export const AgentDashboard: React.FC = () => {
     });
 
     // 4. Live speech transcript relay (Multilingual with deduplication)
-    socket.on('call:live_transcript', (data: {
+    const handleTranscriptEvent = (data: {
       sender: any;
       senderName: string;
       text: string;
       translation?: string;
       language?: string;
-      timestamp: string;
+      timestamp?: string;
     }) => {
+      if (!data || !data.text) return;
       setLogs(prev => {
         const isDuplicate = prev.some(l =>
           l.sender === data.sender &&
@@ -337,6 +340,23 @@ export const AgentDashboard: React.FC = () => {
           }
         ];
       });
+    };
+
+    socket.on('call:live_transcript', handleTranscriptEvent);
+    socket.on('call:transcript', handleTranscriptEvent);
+
+    // 4b. AI Barge-in Interruption Indicator
+    socket.on('call:barge_in', (data: { callId: string; reason?: string }) => {
+      setLogs(prev => [
+        ...prev,
+        {
+          id: 'barge_' + Date.now(),
+          sender: 'system',
+          senderName: 'System',
+          text: '⚡ Customer spoke: AI speech paused instantly (Barge-in active).',
+          timestamp: new Date().toLocaleTimeString()
+        }
+      ]);
     });
 
     // 5. AI Knowledge Base Answer Suggestion
@@ -1109,6 +1129,12 @@ export const AgentDashboard: React.FC = () => {
       return;
     }
 
+    const val = validateIndianMobile(targetPhone);
+    if (!val.isValid || !val.normalizedNumber) {
+      alert(val.error || 'Please enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+
     setCallError(null);
     setLastEndedCall(null);
     setCallDuration(0);
@@ -1124,12 +1150,13 @@ export const AgentDashboard: React.FC = () => {
     setActiveCall({
       callId: callInitId,
       customerName: targetName,
-      customerPhone: targetPhone,
+      customerPhone: val.displayFormatted || val.normalizedNumber,
       customerId,
       preferredLanguage: preferredLang,
       isIncomingSupport: false,
+      isAiCall: true,
       state: 'initiating',
-      statusText: `Initiating AI Voice Call to ${targetName} (${targetPhone})...`
+      statusText: `Initiating KAIRA AI Voice Call to ${targetName} (${val.maskedNumber})...`
     });
 
     setLogs([
@@ -1137,7 +1164,7 @@ export const AgentDashboard: React.FC = () => {
         id: 'log_0',
         sender: 'system',
         senderName: 'System',
-        text: `Automated KAIRA AI Voice Call initiated to ${targetName} at ${targetPhone} (Language: ${SUPPORTED_LANGUAGES[preferredLang as LanguageCode]?.name || 'English'}).`,
+        text: `🤖 KAIRA Autonomous AI Voice Call dispatched to ${targetName} (${val.maskedNumber}) in ${preferredLang === 'ta' ? 'தமிழ் (Tamil)' : 'English'}. Powered by DeepSeek + Deepgram + ElevenLabs.`,
         timestamp: new Date().toLocaleTimeString()
       }
     ]);
@@ -1145,7 +1172,7 @@ export const AgentDashboard: React.FC = () => {
     setActiveTab('console');
 
     try {
-      const res = await fetch('/api/telephony/ai-call', {
+      const res = await fetch('/api/telephony/outbound-ai-call', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1154,7 +1181,7 @@ export const AgentDashboard: React.FC = () => {
         body: JSON.stringify({
           customerId: customerId || null,
           customerName: targetName,
-          customerPhone: targetPhone,
+          customerPhone: val.normalizedNumber,
           language: preferredLang
         })
       });
@@ -1164,18 +1191,43 @@ export const AgentDashboard: React.FC = () => {
         throw new Error(data.error || 'Failed to initiate AI call.');
       }
 
-      if (data.callRecord) {
-        setActiveCall(prev => prev ? {
-          ...prev,
-          callId: data.callRecord.callId,
-          callRecordId: data.callRecord.id,
-          state: 'ringing',
-          statusText: `Ringing ${targetName}'s phone (${targetPhone})...`
-        } : null);
-      }
+      setActiveCall(prev => prev ? {
+        ...prev,
+        callId: data.callId || prev.callId,
+        callRecordId: data.callRecordId || data.callId,
+        state: 'ringing',
+        statusText: `Ringing ${targetName}'s phone (${val.maskedNumber})...`
+      } : null);
+
+      addLog('system', data.message || `Outbound AI call initiated via Twilio media streams.`);
     } catch (err: any) {
       setCallError(err.message || 'Error placing AI call');
       addLog('system', `Error: ${err.message}`);
+    }
+  };
+
+  // Human Takeover of Active Outbound AI Call
+  const handleTakeoverCall = async (callId: string) => {
+    try {
+      const res = await fetch('/api/telephony/takeover-call', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ callId })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to take over call');
+
+      setActiveCall(prev => prev ? {
+        ...prev,
+        isAiCall: false,
+        statusText: 'Call taken over by Agent. AI autonomous mode paused.'
+      } : null);
+      addLog('system', 'Human Agent took over call from AI Voice Agent.');
+    } catch (err: any) {
+      alert(err.message || 'Error taking over call');
     }
   };
 
@@ -1304,6 +1356,13 @@ export const AgentDashboard: React.FC = () => {
       // Twilio Telephony call
       telephonyVoiceManager.endCall();
       if (token) {
+        fetch('/api/telephony/terminate-call', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            callId: activeCall.callRecordId || activeCall.callId
+          })
+        }).catch(() => { });
         fetch('/api/telephony/end-call', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -2091,7 +2150,7 @@ export const AgentDashboard: React.FC = () => {
                 </select>
               </div>
 
-              <div className="sm:col-span-4">
+              <div className="sm:col-span-3">
                 <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
                   Indian Mobile Number (10 Digits)
                 </label>
@@ -2104,21 +2163,40 @@ export const AgentDashboard: React.FC = () => {
                 />
               </div>
 
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  AI Language
+                </label>
+                <select
+                  value={outboundAiLang}
+                  onChange={(e) => setOutboundAiLang(e.target.value as 'en' | 'ta')}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-purple-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-500/20 text-slate-900 font-semibold"
+                >
+                  <option value="en">🇬🇧 English</option>
+                  <option value="ta">🇮🇳 தமிழ் (Tamil)</option>
+                </select>
+              </div>
+
+              <div className="sm:col-span-2 flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleStartAiCall(manualName.trim() || 'Customer', manualPhone.trim(), undefined, outboundAiLang)}
+                  disabled={!manualPhone.trim() || isDialing || cooldownRemaining > 0 || Boolean(activeCall && activeCall.state === 'connected')}
+                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 disabled:opacity-40 transition-colors shadow-xs cursor-pointer"
+                  title="Initiates autonomous AI Voice Agent conversation with DeepSeek + Deepgram + ElevenLabs"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start AI Call</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => promptConfirmCall(manualName.trim() || 'Mobile Customer', manualPhone.trim())}
                   disabled={!manualPhone.trim() || isDialing || cooldownRemaining > 0 || Boolean(activeCall && activeCall.state === 'connected')}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 transition-colors shadow-xs cursor-pointer"
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl text-[11px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 disabled:opacity-40 transition-colors cursor-pointer"
+                  title="Direct PSTN call between support agent and customer"
                 >
-                  <PhoneOutgoing className="w-4 h-4" />
-                  {cooldownRemaining > 0
-                    ? `Cooldown (${cooldownRemaining}s)`
-                    : isDialing
-                      ? 'Dialing...'
-                      : providerStatus?.provider === 'mock'
-                        ? 'Start Simulated Call'
-                        : 'Call Customer'}
+                  <PhoneOutgoing className="w-3 h-3 text-blue-600" />
+                  <span>Agent Direct</span>
                 </button>
               </div>
             </div>
@@ -2199,15 +2277,24 @@ export const AgentDashboard: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2 pt-1">
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        onClick={() => handleStartAiCall(c.name, c.phone || '', c.id, (c.preferredLanguage as any) === 'ta' ? 'ta' : 'en')}
+                        disabled={!c.phone || isDialing || cooldownRemaining > 0 || Boolean(activeCall && activeCall.state === 'connected')}
+                        className="py-2 px-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1 shadow-xs transition-colors cursor-pointer"
+                        title="Autonomous KAIRA Voice AI calls customer mobile"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        AI Voice Call
+                      </button>
                       <button
                         onClick={() => promptConfirmCall(c.name, c.phone || '', c.id)}
                         disabled={!c.phone || isDialing || cooldownRemaining > 0 || Boolean(activeCall && activeCall.state === 'connected')}
-                        className="py-2 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1 shadow-xs transition-colors cursor-pointer"
+                        className="py-2 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 disabled:opacity-40 text-slate-800 font-bold text-[11px] flex items-center justify-center gap-1 transition-colors cursor-pointer"
                         title="Agent speaks directly to customer phone over PSTN"
                       >
-                        <PhoneOutgoing className="w-3.5 h-3.5" />
-                        {cooldownRemaining > 0 ? `Wait (${cooldownRemaining}s)` : providerStatus?.provider === 'mock' ? 'Simulate Call' : 'Dial Mobile'}
+                        <PhoneOutgoing className="w-3.5 h-3.5 text-blue-600" />
+                        Agent Direct
                       </button>
                     </div>
                   </div>
@@ -2389,13 +2476,20 @@ export const AgentDashboard: React.FC = () => {
                         <span>{activeCall.customerPhone || 'Phone number unavailable'}</span>
                       </p>
                     </div>
-                    <span className={`mt-3 rounded-full border px-3 py-1 text-[11px] font-semibold ${activeCall.isIncomingSupport
-                      ? 'border-blue-100 bg-white/70 text-blue-700'
-                      : providerStatus?.provider === 'mock'
-                        ? 'border-amber-200 bg-amber-50 text-amber-800'
-                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    <span className={`mt-3 rounded-full border px-3.5 py-1 text-[11px] font-semibold flex items-center gap-1.5 ${activeCall.isAiCall
+                      ? 'border-purple-300 bg-purple-50 text-purple-800'
+                      : activeCall.isIncomingSupport
+                        ? 'border-blue-100 bg-white/70 text-blue-700'
+                        : providerStatus?.provider === 'mock'
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                       }`}>
-                      {activeCall.isIncomingSupport
+                      {activeCall.isAiCall ? (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5 text-purple-600 animate-pulse" />
+                          <span>Outbound AI Voice Agent ({activeCall.preferredLanguage === 'ta' ? 'தமிழ்' : 'English'}) • DeepSeek + Deepgram + ElevenLabs</span>
+                        </>
+                      ) : activeCall.isIncomingSupport
                         ? 'Support call'
                         : providerStatus?.provider === 'mock'
                           ? 'PSTN Outbound Call (DEMO / SIMULATION)'
@@ -2462,6 +2556,19 @@ export const AgentDashboard: React.FC = () => {
                         More
                       </button>
                     </div>
+                    {activeCall.isAiCall && (
+                      <div className="flex flex-col items-center gap-1.5 w-full">
+                        <button
+                          type="button"
+                          onClick={() => handleTakeoverCall(activeCall.callId)}
+                          className="w-full sm:w-auto px-5 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-indigo-200 transition-all cursor-pointer"
+                        >
+                          <Headphones className="w-4 h-4" />
+                          <span>Take Over Call (Handover to Human)</span>
+                        </button>
+                        <span className="text-[10px] text-slate-500 font-medium">Pauses autonomous AI conversation and connects human agent</span>
+                      </div>
+                    )}
                     <button onClick={handleEndCall} className="flex h-14 w-16 items-center justify-center rounded-full bg-red-600 text-white shadow-lg shadow-red-200 transition hover:bg-red-700 active:scale-95" aria-label="End call" title="End call">
                       <PhoneOff className="h-6 w-6" />
                     </button>
