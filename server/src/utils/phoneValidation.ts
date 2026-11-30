@@ -140,6 +140,51 @@ export function maskPhoneNumber(phone: string): string {
 }
 
 /**
+ * Validates and normalizes phone numbers (supports Indian +91 and international E.164)
+ */
+export function validateAndNormalizePhoneNumber(input: string, countryCode: string = '+91'): PhoneValidationResult {
+  const rawInput = (input || '').trim();
+
+  if (!rawInput) {
+    return {
+      isValid: false,
+      rawInput,
+      error: 'Phone number cannot be empty.'
+    };
+  }
+
+  const code = (countryCode || '+91').trim();
+  if (code === '+91' || (!countryCode && (rawInput.startsWith('+91') || rawInput.replace(/\D/g, '').length === 10))) {
+    return validateAndNormalizeIndianPhone(rawInput);
+  }
+
+  let cleaned = rawInput.replace(/[\s\-\(\)\.\t]/g, '');
+  if (!cleaned.startsWith('+')) {
+    const prefix = code.startsWith('+') ? code : `+${code}`;
+    cleaned = `${prefix}${cleaned.replace(/^0+/, '')}`;
+  }
+
+  if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
+    return {
+      isValid: false,
+      rawInput,
+      error: `Invalid international phone number: "${rawInput}". Must follow E.164 format with 7 to 15 digits.`
+    };
+  }
+
+  const isTestNumber = AUTHORIZED_TEST_NUMBERS.includes(cleaned as any);
+  const maskedNumber = maskPhoneNumber(cleaned);
+
+  return {
+    isValid: true,
+    normalizedNumber: cleaned,
+    maskedNumber,
+    rawInput,
+    isTestNumber
+  };
+}
+
+/**
  * Checks if a normalized number is in the authorized test allowlist
  */
 export function isNumberInTestAllowlist(normalizedNumber: string): boolean {

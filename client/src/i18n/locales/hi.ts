@@ -275,6 +275,7 @@ export const hi: Record<TranslationKey, string> = {
   'admin.nav_customers': "ग्राहक प्रबंधन",
   'admin.nav_agents': "एजेंट प्रबंधन",
   'admin.nav_calls': "कॉल निगरानी",
+  'admin.nav_outbound': "आउटबाउंड कॉल (Outbound Calls)",
   'admin.nav_intelligence': "AI कॉल इंटेलिजेंस",
   'admin.nav_tasks': "फॉलो-अप कार्य",
   'admin.nav_quality': "कॉल गुणवत्ता और विश्वसनीयता",

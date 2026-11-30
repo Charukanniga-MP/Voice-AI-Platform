@@ -273,6 +273,7 @@ export const ur: Record<TranslationKey, string> = {
   'admin.nav_customers': "کسٹمر مینجمنٹ",
   'admin.nav_agents': "ایجنٹ مینجمنٹ",
   'admin.nav_calls': "کال مانیٹرنگ",
+  'admin.nav_outbound': "آؤٹ باؤنڈ کالز (Outbound Calls)",
   'admin.nav_intelligence': "AI कॉल इंटेलिजेंस",
   'admin.nav_tasks': "फॉलो-अप कार्य",
   'admin.nav_quality': "कॉल गुणवत्ता और विश्वसनीयता",

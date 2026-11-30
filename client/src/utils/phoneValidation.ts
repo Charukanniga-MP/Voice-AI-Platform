@@ -11,6 +11,15 @@ export const AUTHORIZED_TEST_NUMBERS = [
   { raw: '9361864634', formatted: '+91 93618 64634', label: 'Test Line 6' }
 ];
 
+export const SUPPORTED_COUNTRY_CODES = [
+  { code: '+91', country: 'India', flag: '🇮🇳', placeholder: '63824 72844', example: '10 digits (6-9)' },
+  { code: '+1', country: 'United States / Canada', flag: '🇺🇸', placeholder: '202 555 0123', example: '10 digits' },
+  { code: '+44', country: 'United Kingdom', flag: '🇬🇧', placeholder: '7911 123456', example: '10-11 digits' },
+  { code: '+61', country: 'Australia', flag: '🇦🇺', placeholder: '412 345 678', example: '9 digits' },
+  { code: '+65', country: 'Singapore', flag: '🇸🇬', placeholder: '8123 4567', example: '8 digits' },
+  { code: '+971', country: 'United Arab Emirates', flag: '🇦🇪', placeholder: '50 123 4567', example: '9 digits' }
+] as const;
+
 export interface ClientPhoneValidation {
   isValid: boolean;
   normalizedNumber?: string;
@@ -90,4 +99,41 @@ export function maskPhoneDisplay(phone?: string | null): string {
     return `+91 ${clean.slice(0, 5)} ****${clean.slice(-1)}`;
   }
   return clean.length > 4 ? `${clean.slice(0, 4)}****` : clean;
+}
+
+export function validatePhoneNumber(input: string, countryCode: string = '+91'): ClientPhoneValidation {
+  const raw = (input || '').trim();
+  if (!raw) {
+    return { isValid: false, error: 'Enter a valid mobile phone number.' };
+  }
+
+  const code = (countryCode || '+91').trim();
+  if (code === '+91' || (!countryCode && (raw.startsWith('+91') || raw.replace(/\D/g, '').length === 10))) {
+    return validateIndianMobile(raw);
+  }
+
+  let cleaned = raw.replace(/[\s\-().\t]/g, '');
+  if (!cleaned.startsWith('+')) {
+    const prefix = code.startsWith('+') ? code : `+${code}`;
+    cleaned = `${prefix}${cleaned.replace(/^0+/, '')}`;
+  }
+
+  if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
+    return {
+      isValid: false,
+      error: 'Invalid international phone format. Please enter a valid number (e.g. +1 202 555 0123).'
+    };
+  }
+
+  const prefix = cleaned.slice(0, 4);
+  const suffix = cleaned.slice(-2);
+  const maskedNumber = `${prefix} **** ${suffix}`;
+  const displayFormatted = cleaned;
+
+  return {
+    isValid: true,
+    normalizedNumber: cleaned,
+    maskedNumber,
+    displayFormatted
+  };
 }

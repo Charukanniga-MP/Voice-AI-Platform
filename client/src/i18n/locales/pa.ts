@@ -273,6 +273,7 @@ export const pa: Record<TranslationKey, string> = {
   'admin.nav_customers': "ਗਾਹਕ ਪ੍ਰਬੰਧਨ",
   'admin.nav_agents': "ਏਜੰਟ ਪ੍ਰਬੰਧਨ",
   'admin.nav_calls': "ਕਾਲ ਨਿਗਰਾਨੀ",
+  'admin.nav_outbound': "ਆਊਟਬਾਊਂਡ ਕਾਲਾਂ (Outbound Calls)",
   'admin.nav_intelligence': "AI कॉल इंटेलिजेंस",
   'admin.nav_tasks': "फॉलो-अप कार्य",
   'admin.nav_quality': "कॉल गुणवत्ता और विश्वसनीयता",

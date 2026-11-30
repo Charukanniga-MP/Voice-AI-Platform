@@ -275,6 +275,7 @@ export const pt: Record<TranslationKey, string> = {
   'admin.nav_customers': "Customer Management",
   'admin.nav_agents': "Agent Management",
   'admin.nav_calls': "Call Monitoring",
+  'admin.nav_outbound': "Chamadas de Saída (Outbound Calls)",
   'admin.nav_intelligence': "AI Call Intelligence",
   'admin.nav_tasks': "Follow-Up Tasks",
   'admin.nav_quality': "Call Quality & Reliability",

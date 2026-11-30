@@ -275,6 +275,7 @@ export const te: Record<TranslationKey, string> = {
   'admin.nav_customers': "కస్టమర్ నిర్వహణ",
   'admin.nav_agents': "ఏజెంట్ నిర్వహణ",
   'admin.nav_calls': "కాల్ పర్యవేక్షణ",
+  'admin.nav_outbound': "అవుట్‌బౌండ్ కాల్స్ (Outbound Calls)",
   'admin.nav_intelligence': "AI కాల్ ఇంటెలిజెన్స్",
   'admin.nav_tasks': "ఫాలో-అప్ టాస్క్‌లు",
   'admin.nav_quality': "కాల్ నాణ్యత & విశ్వసనీయత",

@@ -273,6 +273,7 @@ export const gu: Record<TranslationKey, string> = {
   'admin.nav_customers': "ગ્રાહક સંચાલન",
   'admin.nav_agents': "એજન્ટ સંચાલન",
   'admin.nav_calls': "કૉલ મોનિટરિંગ",
+  'admin.nav_outbound': "આઉટબાઉન્ડ કૉલ્સ (Outbound Calls)",
   'admin.nav_intelligence': "AI कॉल इंटेलिजेंस",
   'admin.nav_tasks': "फॉलो-अप कार्य",
   'admin.nav_quality': "कॉल गुणवत्ता और विश्वसनीयता",

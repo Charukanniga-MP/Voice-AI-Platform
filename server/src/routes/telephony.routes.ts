@@ -9,6 +9,7 @@ import { telephonyLimiter } from '../middleware/rateLimiter.js';
 import { telephonyMediaStreamService } from '../services/telephonyMediaStream.service.js';
 import {
   validateAndNormalizeIndianPhone,
+  validateAndNormalizePhoneNumber,
   maskPhoneNumber,
   AUTHORIZED_TEST_NUMBERS,
   isNumberInTestAllowlist
@@ -455,16 +456,16 @@ router.post('/ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'a
 // 4A-1. Dedicated High-Performance Outbound AI Calling API with Twilio Bidirectional Media Streams
 router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'admin']), async (req: Request, res: Response) => {
   try {
-    const { customerId, customerName, customerPhone, language } = req.body;
+    const { customerId, customerName, customerPhone, countryCode, language } = req.body;
     if (!customerPhone) {
       res.status(400).json({ success: false, error: 'Customer phone number is required.' });
       return;
     }
 
-    // 1. Validate and normalize Indian mobile phone number
-    const validation = validateAndNormalizeIndianPhone(customerPhone);
+    // 1. Validate and normalize phone number (supports Indian +91 and international E.164)
+    const validation = validateAndNormalizePhoneNumber(customerPhone, countryCode);
     if (!validation.isValid || !validation.normalizedNumber) {
-      res.status(400).json({ success: false, error: validation.error || 'Invalid Indian mobile phone number.' });
+      res.status(400).json({ success: false, error: validation.error || 'Invalid phone number.' });
       return;
     }
 
