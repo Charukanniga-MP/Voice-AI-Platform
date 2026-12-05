@@ -1,26 +1,32 @@
 import { ITtsProvider, TtsProviderStatus } from './types.js';
 import { ElevenLabsTtsProvider } from './elevenlabs.provider.js';
+import { EdgeNeuralTtsProvider } from './edge.provider.js';
 import { GoogleTranslateTtsProvider } from './google.provider.js';
 
 /**
  * Unified Text-to-Speech (TTS) Service
- * Manages ElevenLabs as primary natural AI voice provider with automated fallback.
- * Implements in-memory LRU caching to minimize upstream API calls and latency.
+ * Priority: ElevenLabs (if configured) -> Free Edge Neural TTS -> Google Translate fallback.
+ * Implements in-memory LRU caching to minimize upstream calls and latency.
  */
 export class TtsService {
   private elevenLabsProvider: ElevenLabsTtsProvider;
+  private edgeProvider: EdgeNeuralTtsProvider;
   private fallbackProvider: GoogleTranslateTtsProvider;
   private ttsCache: Map<string, Buffer> = new Map();
   private readonly maxCacheEntries = 300;
 
   constructor() {
     this.elevenLabsProvider = new ElevenLabsTtsProvider();
+    this.edgeProvider = new EdgeNeuralTtsProvider();
     this.fallbackProvider = new GoogleTranslateTtsProvider();
   }
 
   public getActiveProvider(): ITtsProvider {
     if (this.elevenLabsProvider.isConfigured()) {
       return this.elevenLabsProvider;
+    }
+    if (this.edgeProvider.isConfigured()) {
+      return this.edgeProvider;
     }
     return this.fallbackProvider;
   }
@@ -29,14 +35,16 @@ export class TtsService {
     activeProvider: string;
     isElevenLabsConfigured: boolean;
     elevenLabs: TtsProviderStatus;
+    edgeNeural: TtsProviderStatus;
     fallback: TtsProviderStatus;
     cachedAudioCount: number;
   } {
-    const isConfigured = this.elevenLabsProvider.isConfigured();
+    const active = this.getActiveProvider();
     return {
-      activeProvider: isConfigured ? 'elevenlabs' : 'fallback',
-      isElevenLabsConfigured: isConfigured,
+      activeProvider: active.getProviderName(),
+      isElevenLabsConfigured: this.elevenLabsProvider.isConfigured(),
       elevenLabs: this.elevenLabsProvider.getStatus(),
+      edgeNeural: this.edgeProvider.getStatus(),
       fallback: this.fallbackProvider.getStatus(),
       cachedAudioCount: this.ttsCache.size
     };
@@ -44,7 +52,7 @@ export class TtsService {
 
   /**
    * Synthesize text to MP3 audio buffer
-   * Tries ElevenLabs first; falls back gracefully to built-in speech synthesis on any error.
+   * Priority: ElevenLabs -> Edge Neural TTS -> Google Translate TTS fallback.
    */
   public async synthesize(text: string, lang = 'en'): Promise<{
     buffer: Buffer;
@@ -56,33 +64,43 @@ export class TtsService {
       throw new Error('Text parameter is required for voice synthesis.');
     }
 
-    const providerName = this.elevenLabsProvider.isConfigured() ? 'elevenlabs' : 'fallback';
-    const cacheKey = `${providerName}:${lang}:${cleanText}`;
+    const activeName = this.getActiveProvider().getProviderName();
+    const cacheKey = `${activeName}:${lang}:${cleanText}`;
 
-    // 1. Check in-memory cache (<1ms response time)
     if (this.ttsCache.has(cacheKey)) {
       return {
         buffer: this.ttsCache.get(cacheKey)!,
-        provider: providerName,
+        provider: activeName,
         cached: true
       };
     }
 
     let audioBuffer: Buffer | null = null;
-    let usedProvider = 'fallback';
+    let usedProvider = 'google_tts';
 
-    // 2. Try ElevenLabs if configured
+    // 1. Try ElevenLabs if configured
     if (this.elevenLabsProvider.isConfigured()) {
       try {
         audioBuffer = await this.elevenLabsProvider.synthesize(cleanText, lang);
         usedProvider = 'elevenlabs';
       } catch (err: any) {
-        console.warn(`[TtsService] ElevenLabs synthesis failed (${err.message}). Falling back to secondary TTS.`);
+        console.warn(`[TtsService] ElevenLabs synthesis failed (${err.message}). Falling back to Edge Neural TTS.`);
         audioBuffer = null;
       }
     }
 
-    // 3. Fallback to Google Translate TTS if ElevenLabs unconfigured or failed
+    // 2. Try Free Microsoft Edge Neural TTS
+    if (!audioBuffer && this.edgeProvider.isConfigured()) {
+      try {
+        audioBuffer = await this.edgeProvider.synthesize(cleanText, lang);
+        usedProvider = 'edge_tts';
+      } catch (edgeErr: any) {
+        console.warn(`[TtsService] Edge Neural TTS failed (${edgeErr.message}). Falling back to Google TTS.`);
+        audioBuffer = null;
+      }
+    }
+
+    // 3. Final fallback to Google Translate TTS
     if (!audioBuffer) {
       try {
         audioBuffer = await this.fallbackProvider.synthesize(cleanText, lang);
@@ -93,7 +111,6 @@ export class TtsService {
       }
     }
 
-    // 4. Update LRU Cache
     if (this.ttsCache.size >= this.maxCacheEntries) {
       const firstKey = this.ttsCache.keys().next().value;
       if (firstKey) this.ttsCache.delete(firstKey);
@@ -107,9 +124,6 @@ export class TtsService {
     };
   }
 
-  /**
-   * Clear in-memory TTS cache
-   */
   public clearCache(): void {
     this.ttsCache.clear();
   }

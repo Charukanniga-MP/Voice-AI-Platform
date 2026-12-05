@@ -98,10 +98,33 @@ export function validateCallbackParams(req: Request, res: Response, next: Functi
   next();
 }
 
-// 1. Get Telephony Provider Configuration Status (Authenticated)
+// 1. Get Telephony Provider Configuration Status & Full Provider Catalog
 router.get('/status', authenticate, (req: Request, res: Response) => {
   const status = telephonyService.getStatus();
   res.json(status);
+});
+
+router.get('/providers', authenticate, (req: Request, res: Response) => {
+  res.json(telephonyService.getAllProvidersStatus());
+});
+
+router.post('/provider', authenticate, requireRole(['agent', 'admin']), (req: Request, res: Response) => {
+  const requested = String(req.body?.provider || '').trim().toLowerCase();
+  if (!['plivo', 'exotel', 'twilio', 'mock'].includes(requested)) {
+    res.status(400).json({ success: false, error: 'Unsupported provider. Choose plivo, exotel, twilio, or mock.' });
+    return;
+  }
+  telephonyService.setProvider(requested as 'plivo' | 'exotel' | 'twilio' | 'mock');
+  res.json({
+    success: true,
+    ...telephonyService.getAllProvidersStatus()
+  });
+});
+
+router.get('/cost-estimate', authenticate, (req: Request, res: Response) => {
+  const provider = String(req.query.provider || telephonyService.getProvider().name);
+  const durationSeconds = Math.max(0, Number(req.query.durationSeconds || 60));
+  res.json(telephonyService.estimateCallCostInr(provider, durationSeconds));
 });
 
 // 1a. Get Controlled Demonstration Test Numbers Allowlist
@@ -174,11 +197,11 @@ router.post('/terminate-call', authenticate, requireRole(['agent', 'admin', 'cus
   }
 });
 
-// 1d. Exotel Call Status Webhook
+// 1d. Exotel & Plivo Call Status Webhooks
 router.all('/webhook/exotel', async (req: Request, res: Response) => {
   try {
-    const provider = telephonyService.getProvider();
-    if (provider.name === 'exotel' && !provider.validateWebhookSignature(req)) {
+    const exotel = telephonyService.getExotelProvider();
+    if (!exotel.validateWebhookSignature(req)) {
       console.warn('[Exotel Webhook] Invalid webhook signature detected.');
       res.status(403).send('Forbidden');
       return;
@@ -186,12 +209,161 @@ router.all('/webhook/exotel', async (req: Request, res: Response) => {
 
     const io = req.app.get('io');
     const payload = { ...req.query, ...req.body };
-    const updated = await telephonyService.handleCallStatusWebhook(payload, io, 'exotel');
+    await telephonyService.handleCallStatusWebhook(payload, io, 'exotel');
 
     res.type('text/plain').send('OK');
   } catch (err: any) {
     console.error('[Exotel Webhook Error]', err);
     res.status(500).send('Error');
+  }
+});
+
+router.all('/webhook/plivo', async (req: Request, res: Response) => {
+  try {
+    const plivo = telephonyService.getPlivoProvider();
+    if (!plivo.validateWebhookSignature(req)) {
+      console.warn('[Plivo Webhook] Invalid webhook signature detected.');
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    const io = req.app.get('io');
+    const payload = { ...req.query, ...req.body };
+    await telephonyService.handleCallStatusWebhook(payload, io, 'plivo');
+
+    res.type('text/plain').send('OK');
+  } catch (err: any) {
+    console.error('[Plivo Webhook Error]', err);
+    res.status(500).send('Error');
+  }
+});
+
+router.all('/plivo/answer', async (req: Request, res: Response) => {
+  try {
+    let callId = (req.query.callId as string) || (req.body?.callId as string) || '';
+    const lang = (req.query.lang as string) || (req.body?.lang as string) || 'tanglish';
+    let name = (req.query.name as string) || (req.body?.name as string) || 'Customer';
+    const providerCallSid = (req.body?.CallUUID || req.query.CallUUID || '') as string;
+    const fromPhone = (req.body?.From || req.query.From || '') as string;
+
+    // Inbound +91 SIM call directly to Plivo number (no pre-registered outbound callId)
+    if (!callId) {
+      callId = `pstn_in_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      name = fromPhone ? `Caller (${maskPhoneNumber(fromPhone)})` : 'Inbound +91 Caller';
+      await prisma.callRecord.create({
+        data: {
+          callId,
+          providerCallSid: providerCallSid || callId,
+          customerName: name,
+          customerPhone: fromPhone || null,
+          agentName: 'KAIRA AI',
+          type: 'ai_voice',
+          direction: 'incoming',
+          status: 'active',
+          language: lang,
+          startTime: new Date(),
+          providerName: 'plivo'
+        }
+      }).catch((e) => console.warn('[Plivo Inbound] CallRecord warning:', e));
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to('role:agent').to('role:admin').emit('call:status_changed', {
+          callId,
+          status: 'active',
+          direction: 'incoming',
+          type: 'ai_voice',
+          providerName: 'plivo',
+          customerName: name,
+          customerPhone: fromPhone ? maskPhoneNumber(fromPhone) : 'Inbound +91',
+          language: lang
+        });
+      }
+    }
+
+    const publicBase = (process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL || '').trim();
+    let wsUrl = '';
+    if (publicBase) {
+      wsUrl = publicBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://').replace(/\/$/, '') + '/media-stream';
+    } else {
+      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+      const isHttps = (req.headers['x-forwarded-proto'] as string) === 'https' || req.secure;
+      wsUrl = `${isHttps ? 'wss' : 'ws'}://${host}/media-stream`;
+    }
+
+    const baseHttp = publicBase || `${(req.headers['x-forwarded-proto'] as string) || req.protocol || 'http'}://${(req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000'}`;
+    const statusCallbackUrl = `${baseHttp.replace(/\/$/, '')}/api/telephony/webhook/plivo`;
+
+    const xml = telephonyService.getPlivoProvider().generateStreamAnswerXml({
+      wsUrl,
+      callId,
+      language: lang,
+      customerName: name,
+      statusCallbackUrl
+    });
+
+    res.type('text/xml').send(xml);
+  } catch (err: any) {
+    console.error('[Plivo Answer Error]', err);
+    res.type('text/xml').send('<Response><Speak>Welcome to Kaira Technologies Kovilpatti.</Speak></Response>');
+  }
+});
+
+// Unified Inbound +91 Answer Webhook (Twilio / Exotel / Plivo) -> Routes straight to the same AI Media Stream
+router.all('/inbound/answer', async (req: Request, res: Response) => {
+  try {
+    const providerParam = String(req.query.provider || req.body?.provider || (req.body?.CallUUID ? 'plivo' : 'twilio')).toLowerCase();
+    const lang = String(req.query.lang || req.body?.lang || 'tanglish');
+    const fromPhone = String(req.body?.From || req.query.From || '');
+    const providerSid = String(req.body?.CallSid || req.body?.CallUUID || req.query.CallSid || '');
+    const callId = `pstn_in_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const callerLabel = fromPhone ? `Caller (${maskPhoneNumber(fromPhone)})` : 'Inbound +91 Caller';
+
+    await prisma.callRecord.create({
+      data: {
+        callId,
+        providerCallSid: providerSid || callId,
+        customerName: callerLabel,
+        customerPhone: fromPhone || null,
+        agentName: 'KAIRA AI',
+        type: 'ai_voice',
+        direction: 'incoming',
+        status: 'active',
+        language: lang,
+        startTime: new Date(),
+        providerName: providerParam
+      }
+    }).catch(() => {});
+
+    const publicBase = (process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL || '').trim();
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+    const isHttps = (req.headers['x-forwarded-proto'] as string) === 'https' || req.secure;
+    const wsUrl = publicBase
+      ? publicBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://').replace(/\/$/, '') + '/media-stream'
+      : `${isHttps ? 'wss' : 'ws'}://${host}/media-stream`;
+
+    if (providerParam === 'plivo') {
+      const xml = telephonyService.getPlivoProvider().generateStreamAnswerXml({
+        wsUrl,
+        callId,
+        language: lang,
+        customerName: callerLabel
+      });
+      res.type('text/xml').send(xml);
+      return;
+    }
+
+    const voiceResponse = new twilio.twiml.VoiceResponse();
+    const connect = voiceResponse.connect();
+    const stream = connect.stream({ url: `${wsUrl}?provider=${encodeURIComponent(providerParam)}` });
+    stream.parameter({ name: 'provider', value: providerParam });
+    stream.parameter({ name: 'callId', value: callId });
+    stream.parameter({ name: 'language', value: lang });
+    stream.parameter({ name: 'customerName', value: callerLabel });
+    res.type('text/xml').send(voiceResponse.toString());
+  } catch (err: any) {
+    console.error('[Inbound Answer Error]', err);
+    res.type('text/xml').send('<Response><Say>Welcome to Kaira Technologies Kovilpatti.</Say></Response>');
   }
 });
 
@@ -456,13 +628,16 @@ router.post('/ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'a
 // 4A-1. Dedicated High-Performance Outbound AI Calling API with Twilio Bidirectional Media Streams
 router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['agent', 'admin', 'customer']), async (req: Request, res: Response) => {
   try {
-    const { customerId, customerName, customerPhone, countryCode, language } = req.body;
+    const { customerId, customerName, customerPhone, countryCode, language, provider: requestedProviderName } = req.body;
     const effectiveCustomerId = req.user?.role === 'customer' ? req.user.id : (customerId || null);
     const effectiveCustomerName = req.user?.role === 'customer' ? (req.user.name || customerName || 'Valued Customer') : (customerName || 'Customer');
     if (!customerPhone) {
       res.status(400).json({ success: false, error: 'Customer phone number is required.' });
       return;
     }
+
+    const selectedProvider = telephonyService.getProviderByName(requestedProviderName);
+    const providerName = selectedProvider.name;
 
     // 1. Validate and normalize phone number (supports Indian +91 and international E.164)
     const validation = validateAndNormalizePhoneNumber(customerPhone, countryCode);
@@ -484,7 +659,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
       return;
     }
 
-    const callLang = language === 'ta' ? 'ta' : 'en';
+    const callLang = language === 'ta' ? 'ta' : language === 'tanglish' ? 'tanglish' : 'en';
     const callId = 'pstn_ai_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
 
     // 3. Create CallRecord in Database with initial status "initiated"
@@ -502,7 +677,7 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
         status: 'initiated',
         language: callLang,
         startTime: new Date(),
-        providerName: 'twilio'
+        providerName
       }
     });
 
@@ -513,10 +688,100 @@ router.post('/outbound-ai-call', telephonyLimiter, authenticate, requireRole(['a
         status: 'initiated',
         direction: 'outgoing',
         type: 'ai_voice',
+        providerName,
         customerName: callRecord.customerName,
         customerPhone: maskedNumber,
         language: callLang
       });
+    }
+
+    const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:5000';
+    const publicBase = (process.env.NGROK_URL || process.env.PUBLIC_BASE_URL || process.env.PUBLIC_URL || process.env.WEBHOOK_URL || '').trim();
+    const externalBase = (publicBase || `${protocol}://${host}`).replace(/\/$/, '');
+
+    // Route through Plivo / Exotel / Mock when selected instead of Twilio-only
+    if (providerName !== 'twilio') {
+      const providerResult = await selectedProvider.initiateOutboundCall({
+        destinationNumber: normalizedNumber,
+        customerName: effectiveCustomerName,
+        agentId: req.user!.id,
+        agentName: req.user!.name,
+        callbackBaseUrl: externalBase,
+        customData: {
+          callId,
+          language: callLang,
+          answerUrl:
+            providerName === 'plivo'
+              ? `${externalBase}/api/telephony/plivo/answer?callId=${encodeURIComponent(callId)}&lang=${encodeURIComponent(callLang)}&name=${encodeURIComponent(effectiveCustomerName)}`
+              : undefined
+        }
+      });
+
+      if (!providerResult.success) {
+        await prisma.callRecord.update({
+          where: { id: callRecord.id },
+          data: {
+            status: 'failed',
+            failureReason: providerResult.error || `${providerName} dispatch failed`,
+            endTime: new Date()
+          }
+        });
+        if (io) {
+          const failEvent = { callId, status: 'failed', error: providerResult.error };
+          io.to('role:agent').to('role:admin').emit('call:status_changed', failEvent);
+          if (effectiveCustomerId) io.to(`user:${effectiveCustomerId}`).emit('call:status_changed', failEvent);
+        }
+        res.status(400).json({
+          success: false,
+          callId,
+          providerName,
+          status: 'failed',
+          error: providerResult.error,
+          configured: selectedProvider.isConfigured(),
+          pricing: selectedProvider.getStatus().pricing
+        });
+        return;
+      }
+
+      await prisma.callRecord.update({
+        where: { id: callRecord.id },
+        data: {
+          providerCallSid: providerResult.providerCallId || callId,
+          status: 'ringing'
+        }
+      });
+
+      if (io) {
+        const ringEvent = {
+          callId,
+          status: 'ringing',
+          direction: 'outgoing',
+          type: 'ai_voice',
+          providerName,
+          providerCallSid: providerResult.providerCallId,
+          customerName: effectiveCustomerName,
+          customerPhone: maskedNumber,
+          language: callLang
+        };
+        io.to('role:agent').to('role:admin').emit('call:status_changed', ringEvent);
+        if (effectiveCustomerId) io.to(`user:${effectiveCustomerId}`).emit('call:status_changed', ringEvent);
+      }
+
+      res.json({
+        success: true,
+        callId,
+        providerName,
+        providerCallSid: providerResult.providerCallId,
+        customerPhone: maskedNumber,
+        customerName: effectiveCustomerName,
+        status: 'ringing',
+        language: callLang,
+        dispatched: true,
+        pricing: selectedProvider.getStatus().pricing,
+        message: `Outbound AI call initiated via ${selectedProvider.displayName} (Call ID: ${providerResult.providerCallId}).`
+      });
+      return;
     }
 
     // 4. Dial customer via Twilio Calls REST API

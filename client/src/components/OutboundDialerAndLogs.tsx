@@ -75,7 +75,24 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
   const [countryCode, setCountryCode] = useState('+91');
   const [phoneNumber, setPhoneNumber] = useState('');
   const [customerName, setCustomerName] = useState('');
-  const [language, setLanguage] = useState<'en' | 'ta'>('en');
+  const [language, setLanguage] = useState<'en' | 'ta' | 'tanglish'>('en');
+  const [selectedProvider, setSelectedProvider] = useState<'plivo' | 'exotel' | 'twilio' | 'mock'>('plivo');
+  const [providersCatalog, setProvidersCatalog] = useState<Array<{
+    provider: string;
+    displayName: string;
+    configured: boolean;
+    callerId?: string;
+    message?: string;
+    pricing?: {
+      rateDisplay: string;
+      costPerHourDisplay: string;
+      audioStreamingFree: boolean;
+      audioStreamingDisplay: string;
+      fixedCostsDisplay: string;
+      ratePerMinInr: number;
+    };
+  }>>([]);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   const [consentGiven, setConsentGiven] = useState(true);
   const [isCalling, setIsCalling] = useState(false);
   const [dialerStatusMsg, setDialerStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -103,15 +120,59 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
 
   const fetchProviderStatus = async () => {
     try {
-      const res = await fetch('/api/telephony/status', {
-        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined
-      });
-      if (res.ok) {
-        const data = await res.json();
+      const [statusRes, catalogRes] = await Promise.all([
+        fetch('/api/telephony/status', {
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined
+        }),
+        fetch('/api/telephony/providers', {
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined
+        })
+      ]);
+      if (statusRes.ok) {
+        const data = await statusRes.json();
         setProviderStatus(data);
+        if (data?.provider && ['plivo', 'exotel', 'twilio', 'mock'].includes(data.provider)) {
+          setSelectedProvider(data.provider);
+        }
+      }
+      if (catalogRes.ok) {
+        const cat = await catalogRes.json();
+        if (Array.isArray(cat.providers)) {
+          setProvidersCatalog(cat.providers);
+        }
+        if (cat.activeProvider && ['plivo', 'exotel', 'twilio', 'mock'].includes(cat.activeProvider)) {
+          setSelectedProvider(cat.activeProvider);
+        }
       }
     } catch {
       // Graceful fallback
+    }
+  };
+
+  const handleSelectProvider = async (prov: 'plivo' | 'exotel' | 'twilio' | 'mock') => {
+    setSelectedProvider(prov);
+    setSwitchingProvider(true);
+    try {
+      const res = await fetch('/api/telephony/provider', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+        },
+        body: JSON.stringify({ provider: prov })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.providers)) {
+          setProvidersCatalog(data.providers);
+          const matched = data.providers.find((p: any) => p.provider === prov);
+          if (matched) setProviderStatus(matched);
+        }
+      }
+    } catch {
+      // ignore error
+    } finally {
+      setSwitchingProvider(false);
     }
   };
 
@@ -306,7 +367,8 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
           customerName: customerName.trim() || 'Valued Customer',
           customerPhone: val.normalizedNumber,
           countryCode,
-          language
+          language,
+          provider: selectedProvider
         })
       });
 
@@ -315,9 +377,10 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
         throw new Error(data.error || 'Failed to initiate outbound call.');
       }
 
+      const activeProvLabel = selectedProvider.toUpperCase();
       setDialerStatusMsg({
         type: 'success',
-        text: `Call initiated to ${val.maskedNumber || val.normalizedNumber} via Twilio${data.providerCallSid ? ` (SID: ${data.providerCallSid})` : ''}.`
+        text: `Call initiated to ${val.maskedNumber || val.normalizedNumber} via ${activeProvLabel}${data.providerCallSid ? ` (ID: ${data.providerCallSid})` : ''}.`
       });
 
       setActiveCall({
@@ -332,7 +395,7 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
           {
             id: 'sys_1',
             sender: 'system',
-            text: `Dialing ${val.maskedNumber || val.normalizedNumber} via Twilio Calls REST API (SID: ${data.providerCallSid || data.callId})...`,
+            text: `Dialing ${val.maskedNumber || val.normalizedNumber} via ${activeProvLabel} REST API (ID: ${data.providerCallSid || data.callId})...`,
             time: new Date().toLocaleTimeString()
           }
         ]
@@ -493,7 +556,7 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
           <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
             <span>Outbound Call Dialer & Call Logs</span>
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-100 text-purple-700 border border-purple-200">
-              Twilio Media Streams
+              Plivo · Exotel · Twilio Streams
             </span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
@@ -535,38 +598,118 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
         </div>
       </div>
 
-      {/* Telephony Gateway Status Banner */}
-      {providerStatus && (
-        <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs transition-all ${providerStatus.configured
-          ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950 shadow-2xs'
-          : 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-2xs'
-          }`}>
-          <div className="flex items-start sm:items-center gap-3">
-            <div className={`p-2.5 rounded-xl shrink-0 ${providerStatus.configured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
-              <Radio className={`w-4 h-4 ${providerStatus.configured ? 'text-emerald-600' : 'text-amber-600 animate-pulse'}`} />
-            </div>
-            <div>
-              <div className="font-extrabold flex flex-wrap items-center gap-2">
-                <span>Telephony Gateway: {providerStatus.displayName || 'Twilio Programmable Voice'}</span>
-                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${providerStatus.configured
-                  ? 'bg-emerald-200 text-emerald-900 border border-emerald-300'
-                  : 'bg-amber-200 text-amber-900 border border-amber-300'
-                  }`}>
-                  {providerStatus.configured ? 'Live Carrier Calling Ready' : 'Twilio Credentials Required'}
-                </span>
+      {/* Telephony Gateway & Carrier Pricing Comparison */}
+      {(providerStatus || providersCatalog.length > 0) && (
+        <div className="space-y-3">
+          {providerStatus && (
+            <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs transition-all ${providerStatus.configured
+              ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950 shadow-2xs'
+              : 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-2xs'
+              }`}>
+              <div className="flex items-start sm:items-center gap-3">
+                <div className={`p-2.5 rounded-xl shrink-0 ${providerStatus.configured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                  <Radio className={`w-4 h-4 ${providerStatus.configured ? 'text-emerald-600' : 'text-amber-600 animate-pulse'}`} />
+                </div>
+                <div>
+                  <div className="font-extrabold flex flex-wrap items-center gap-2">
+                    <span>Telephony Gateway: {providerStatus.displayName}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${providerStatus.configured
+                      ? 'bg-emerald-200 text-emerald-900 border border-emerald-300'
+                      : 'bg-amber-200 text-amber-900 border border-amber-300'
+                      }`}>
+                      {providerStatus.configured ? 'Live Carrier Calling Ready' : 'Carrier Credentials Required'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-slate-600 leading-relaxed">
+                    {providerStatus.message}
+                  </p>
+                </div>
               </div>
-              <p className="mt-1 text-slate-600 leading-relaxed">
-                {providerStatus.configured
-                  ? `Outbound Caller ID: ${providerStatus.callerId || 'Configured'} • Ready to dial customer phone numbers via Twilio.`
-                  : 'To place real phone calls to customers, configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_CALLER_ID in server/.env.'}
-              </p>
-            </div>
-          </div>
-          {providerStatus.callerId && (
-            <div className="font-mono font-bold text-xs bg-white px-3 py-1.5 rounded-xl border border-slate-200 text-slate-800 shrink-0 self-start sm:self-auto shadow-2xs">
-              Caller ID: {providerStatus.callerId}
+              {providerStatus.callerId && (
+                <div className="font-mono font-bold text-xs bg-white px-3 py-1.5 rounded-xl border border-slate-200 text-slate-800 shrink-0 self-start sm:self-auto shadow-2xs">
+                  Caller ID: {providerStatus.callerId}
+                </div>
+              )}
             </div>
           )}
+
+          {providersCatalog.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {providersCatalog
+                .filter((p) => ['plivo', 'exotel', 'twilio'].includes(p.provider))
+                .map((p) => {
+                  const isActive = selectedProvider === p.provider;
+                  return (
+                    <button
+                      key={p.provider}
+                      type="button"
+                      disabled={switchingProvider}
+                      onClick={() => handleSelectProvider(p.provider as 'plivo' | 'exotel' | 'twilio')}
+                      className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${isActive
+                        ? 'bg-indigo-50/90 border-indigo-400 ring-2 ring-indigo-200 shadow-xs'
+                        : 'bg-white border-slate-200 hover:border-indigo-300'
+                        }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-sm text-slate-900 capitalize">{p.provider}</span>
+                        <div className="flex items-center gap-1.5">
+                          {p.pricing?.audioStreamingFree && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                              Free Stream
+                            </span>
+                          )}
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${p.configured ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>
+                            {isActive ? 'Selected' : (p.configured ? 'Ready' : 'Setup')}
+                          </span>
+                        </div>
+                      </div>
+                      {p.pricing && (
+                        <div className="mt-2 space-y-0.5 text-[11px] text-slate-600">
+                          <div className="font-bold text-slate-800">
+                            {p.pricing.rateDisplay} · {p.pricing.costPerHourDisplay}
+                          </div>
+                          <div className="text-slate-500 leading-snug">{p.pricing.fixedCostsDisplay}</div>
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Option B Hybrid Bar: ₹0 Public Website Link (/talk) + Embeddable Floating Widget */}
+          <div className="p-3.5 rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50/80 to-purple-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div>
+              <div className="font-extrabold text-indigo-950">Hybrid Channel Ready: ₹0 Website Calls (/talk) + {selectedProvider.toUpperCase()} +91 PSTN</div>
+              <p className="text-slate-600 mt-0.5">
+                Share <code className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 font-mono text-[11px]">{typeof window !== 'undefined' ? `${window.location.origin}/talk` : '/talk'}</code> on Google, Instagram, WhatsApp or QR for ₹0 browser calls using the same AI brain.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') window.open('/talk', '_blank', 'noopener,noreferrer');
+                }}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+              >
+                Open /talk (₹0)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && navigator.clipboard) {
+                    const snippet = `<script src="${window.location.origin}/api/voice/widget.js"></script>`;
+                    navigator.clipboard.writeText(snippet);
+                    setDialerStatusMsg({ type: 'info', text: 'Copied embed script for your website footer!' });
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-50 text-indigo-800 font-bold border border-indigo-200 cursor-pointer"
+              >
+                Copy Website Widget
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -706,10 +849,11 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
                 </label>
                 <select
                   value={language}
-                  onChange={(e) => setLanguage(e.target.value as 'en' | 'ta')}
+                  onChange={(e) => setLanguage(e.target.value as 'en' | 'ta' | 'tanglish')}
                   className="w-full px-2.5 py-1.5 text-xs bg-slate-900 border border-white/10 rounded-xl focus:outline-none focus:ring-1 focus:ring-purple-400 text-white font-semibold cursor-pointer"
                 >
                   <option value="en">🇬🇧 English</option>
+                  <option value="tanglish">🇮🇳 Tanglish (தமிழ் + Eng)</option>
                   <option value="ta">🇮🇳 தமிழ் (Tamil)</option>
                 </select>
               </div>
@@ -1197,6 +1341,40 @@ export const OutboundDialerAndLogs: React.FC<OutboundDialerAndLogsProps> = ({
               </table>
             </div>
           )}
+
+          {/* Option B Hybrid Bar: ₹0 Public Website Link (/talk) + Embeddable Floating Widget */}
+          <div className="p-3.5 rounded-2xl border border-indigo-200 bg-gradient-to-r from-indigo-50/80 to-purple-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div>
+              <div className="font-extrabold text-indigo-950">Hybrid Channel Ready: ₹0 Website Calls (/talk) + {selectedProvider.toUpperCase()} +91 PSTN</div>
+              <p className="text-slate-600 mt-0.5">
+                Share <code className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 font-mono text-[11px]">{typeof window !== 'undefined' ? `${window.location.origin}/talk` : '/talk'}</code> on Google, Instagram, WhatsApp or QR for ₹0 browser calls using the same AI brain.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') window.open('/talk', '_blank', 'noopener,noreferrer');
+                }}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+              >
+                Open /talk (₹0)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && navigator.clipboard) {
+                    const snippet = `<script src="${window.location.origin}/api/voice/widget.js"></script>`;
+                    navigator.clipboard.writeText(snippet);
+                    setDialerStatusMsg({ type: 'info', text: 'Copied embed script for your website footer!' });
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-50 text-indigo-800 font-bold border border-indigo-200 cursor-pointer"
+              >
+                Copy Website Widget
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

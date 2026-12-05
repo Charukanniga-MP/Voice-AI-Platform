@@ -104,16 +104,42 @@ if (isHttpsRequested) {
   server = http.createServer(app);
 }
 
-// Recognize Cloudflare Quick Tunnel dynamic hostnames (https://*.trycloudflare.com)
+// Recognize dynamic tunnel hostnames (Cloudflare, ngrok, localtunnel, devtunnels)
 const isAllowedTunnelOrigin = (originUrl: string): boolean => {
-  return /^https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com$/.test(originUrl);
+  return /^https:\/\/[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok-free\.dev|ngrok\.io|loca\.lt|inc1\.devtunnels\.ms)$/.test(originUrl);
 };
+
+const isPrivateNetworkOrigin = (originUrl: string): boolean => {
+  try {
+    const parsed = new URL(originUrl);
+    const host = parsed.hostname;
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    );
+  } catch {
+    return false;
+  }
+};
+
+const extraEnvOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim().replace(/\/$/, ''))
+  .filter(Boolean);
 
 const rawAllowedOrigins = [
   env.FRONTEND_URL,
   process.env.CLIENT_URL,
   process.env.PUBLIC_URL,
+  process.env.PUBLIC_BASE_URL,
+  process.env.NGROK_URL,
   process.env.TUNNEL_URL,
+  ...extraEnvOrigins,
   'http://localhost:5173',
   'https://localhost:5173',
   'http://127.0.0.1:5173',
@@ -124,7 +150,21 @@ const rawAllowedOrigins = [
   'https://127.0.0.1:5000',
   'http://localhost:3000',
   'https://localhost:3000'
-].filter(Boolean) as string[];
+]
+  .filter(Boolean)
+  .map((o) => String(o).replace(/\/$/, ''));
+
+const isOriginAllowed = (origin?: string): boolean => {
+  if (!origin) return true;
+  const cleanOrigin = origin.replace(/\/$/, '');
+  if (rawAllowedOrigins.includes(cleanOrigin) || isAllowedTunnelOrigin(cleanOrigin)) {
+    return true;
+  }
+  if (env.NODE_ENV !== 'production' && isPrivateNetworkOrigin(cleanOrigin)) {
+    return true;
+  }
+  return false;
+};
 
 // 1. Disable server fingerprinting
 app.disable('x-powered-by');
@@ -168,17 +208,13 @@ app.use(
   })
 );
 
-// 3. Strict CORS Whitelist
+// 3. Strict CORS Whitelist (shared for Express & Socket.IO)
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
-    if (!origin) return callback(null, true);
-    const isProd = env.NODE_ENV === 'production';
-    if (rawAllowedOrigins.includes(origin) || isAllowedTunnelOrigin(origin)) {
+    if (isOriginAllowed(origin)) {
       return callback(null, true);
     }
-    if (!isProd && (origin.includes('localhost') || origin.includes('127.0.0.1'))) {
-      return callback(null, true);
-    }
+    console.warn(`[CORS] Blocked origin: ${origin}`);
     callback(new Error(`Blocked by CORS policy: Origin ${origin} not allowed.`));
   },
   credentials: true,
@@ -199,12 +235,7 @@ app.use('/api/', generalApiLimiter);
 const io = new SocketIOServer(server, {
   cors: {
     origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      const isProd = env.NODE_ENV === 'production';
-      if (rawAllowedOrigins.includes(origin) || isAllowedTunnelOrigin(origin)) {
-        return callback(null, true);
-      }
-      if (!isProd && (origin.includes('localhost') || origin.includes('127.0.0.1'))) {
+      if (isOriginAllowed(origin)) {
         return callback(null, true);
       }
       callback(new Error('Blocked by Socket.IO CORS'));

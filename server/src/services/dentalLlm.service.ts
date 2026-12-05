@@ -22,7 +22,7 @@ export interface DentalAiResponse {
   isGeneralDentalKnowledge: boolean;
   isClinicSpecific: boolean;
   confidence: number;
-  provider: 'gemini' | 'openai' | 'built-in-intelligence';
+  provider: 'groq' | 'gemini' | 'openai' | 'ollama' | 'built-in-intelligence';
 }
 
 /**
@@ -70,11 +70,27 @@ export const VERIFIED_CLINIC_DATA = {
 
 export class DentalLlmService {
   private openai: OpenAI | null = null;
+  private groq: OpenAI | null = null;
   private geminiApiKey: string | null = null;
   public isQuotaExhausted: boolean = false;
 
   constructor() {
-    // 1. Initialize OpenAI if available
+    // 1. Initialize Groq (Fast Free-Tier Cloud LLM)
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqKey && !groqKey.includes('your-') && !groqKey.includes('replace-')) {
+      try {
+        this.groq = new OpenAI({
+          apiKey: groqKey,
+          baseURL: 'https://api.groq.com/openai/v1',
+          timeout: 4000,
+          maxRetries: 0
+        });
+      } catch (err) {
+        console.warn('[DentalLLM] Failed to initialize Groq client:', err);
+      }
+    }
+
+    // 2. Initialize OpenAI if available
     const openAiKey = process.env.OPENAI_API_KEY?.trim();
     if (openAiKey && !openAiKey.includes('your-') && !openAiKey.includes('replace-')) {
       try {
@@ -84,7 +100,7 @@ export class DentalLlmService {
       }
     }
 
-    // 2. Initialize Google Gemini if available
+    // 3. Initialize Google Gemini if available
     const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
     if (geminiKey && !geminiKey.includes('your-') && !geminiKey.includes('replace-')) {
       this.geminiApiKey = geminiKey;
@@ -138,7 +154,26 @@ ${priceList}`;
     const effectiveQuery = resolved.resolvedQuery;
     const currentTopic = resolved.topic || activeTopic;
 
-    // 2. Check for Google Gemini if configured
+    // 2. Check Groq (llama-3.3-70b-versatile) if configured
+    if (this.groq) {
+      try {
+        const groqAnswer = await this.callGroq(effectiveQuery, currentTopic, patientName, callHistory);
+        if (groqAnswer && groqAnswer.length > 5) {
+          return {
+            answer: groqAnswer,
+            resolvedTopic: currentTopic,
+            isGeneralDentalKnowledge: true,
+            isClinicSpecific: this.isClinicSpecificQuery(effectiveQuery),
+            confidence: 0.95,
+            provider: 'groq'
+          };
+        }
+      } catch (err: any) {
+        console.warn('[DentalLLM] Groq call failed, falling back:', err?.message || err);
+      }
+    }
+
+    // 3. Check for Google Gemini if configured (gemini-2.0-flash)
     if (this.geminiApiKey && !this.isQuotaExhausted) {
       try {
         const geminiAnswer = await this.callGemini(effectiveQuery, currentTopic, patientName, callHistory);
@@ -281,7 +316,8 @@ ${priceList}`;
     }
     contents.push({ role: 'user', parts: [{ text: query }] });
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${this.geminiApiKey}`;
+    const geminiModel = process.env.GEMINI_MODEL?.trim() || 'gemini-2.0-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${this.geminiApiKey}`;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -303,6 +339,30 @@ ${priceList}`;
     const data = await response.json();
     const candidateText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
     return candidateText || null;
+  }
+
+  private async callGroq(
+    query: string,
+    activeTopic?: string,
+    patientName?: string,
+    history: any[] = []
+  ): Promise<string | null> {
+    const systemPrompt = this.buildSystemPrompt(patientName, activeTopic);
+    const messages: any[] = [{ role: 'system', content: systemPrompt }];
+    for (const item of history.slice(-4)) {
+      const role = (item.role === 'assistant' || item.sender === 'ai' || item.sender === 'receptionist') ? 'assistant' : 'user';
+      const content = item.content || item.text;
+      if (content) messages.push({ role, content });
+    }
+    messages.push({ role: 'user', content: query });
+
+    const completion = await this.groq!.chat.completions.create({
+      model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
+      messages,
+      temperature: 0.2,
+      max_tokens: 120
+    });
+    return completion.choices[0]?.message?.content?.trim() || null;
   }
 
   /**

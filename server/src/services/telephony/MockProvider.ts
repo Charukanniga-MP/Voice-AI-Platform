@@ -3,8 +3,21 @@ import {
   OutboundCallRequest,
   OutboundCallResult,
   CallStatusUpdate,
-  TelephonyProviderStatus
+  TelephonyProviderStatus,
+  TelephonyPricingProfile
 } from './types.js';
+
+export const MOCK_PRICING: TelephonyPricingProfile = {
+  ratePerMinInr: 0,
+  rateDisplay: '₹0.00/min (Sandbox)',
+  costPerHourInr: 0,
+  costPerHourDisplay: '₹0.00 / hour',
+  audioStreamingFree: true,
+  audioStreamingCostPerMinInr: 0,
+  audioStreamingDisplay: 'Free local simulation',
+  fixedCostsDisplay: 'Zero carrier cost (simulation mode)',
+  gstPercent: 0
+};
 
 /**
  * Mock Telephony Provider for Controlled Testing & Demonstrations
@@ -41,6 +54,7 @@ export class MockTelephonyProvider implements ITelephonyProvider {
       callerIdStatus: 'missing',
       browserCallingStatus: 'not_enabled',
       realCallingStatus: 'simulation_mode',
+      pricing: MOCK_PRICING,
       details: {
         activeSimulations: this.activeSimulations.size
       }

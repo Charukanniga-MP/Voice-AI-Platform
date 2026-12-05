@@ -45,9 +45,14 @@ export const AudioDeviceModal: React.FC<AudioDeviceModalProps> = ({
   const loadDevices = useCallback(async () => {
     try {
       setPermissionError(null);
-      // Pre-check permission
+      // Pre-check permission & secure context
       const perm = await audioDeviceManager.checkMicrophonePermission();
-      if (perm.state === 'denied') {
+      if (perm.state === 'unsupported') {
+        const originHint = typeof window !== 'undefined' ? window.location.origin : '';
+        setPermissionError(
+          `Browser blocked microphone on ${originHint}. Open http://localhost:5173 (or HTTPS) to use microphone & speakers.`
+        );
+      } else if (perm.state === 'denied') {
         setPermissionError(perm.error || 'Microphone access is blocked.');
       }
 

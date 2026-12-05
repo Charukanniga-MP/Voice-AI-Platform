@@ -1,5 +1,6 @@
 import { prisma } from '../db.js';
-import OpenAI from 'openai';
+import { llmRouter } from './llmRouter.service.js';
+import { normalizeLangCode, expandTanglishForSearch, toTanglishFallback } from '../utils/tanglish.js';
 
 interface SearchResult {
   entry: any;
@@ -149,31 +150,13 @@ const SYNONYMS: Record<string, string[]> = {
 };
 
 class KnowledgeService {
-  private openai: OpenAI | null = null;
-  public isQuotaExhausted: boolean = false;
-
-  constructor() {
-    if (process.env.OPENAI_API_KEY && !process.env.OPENAI_API_KEY.includes('your-')) {
-      this.openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 800, maxRetries: 0 });
-    }
+  public get isQuotaExhausted(): boolean {
+    return llmRouter.isOpenAiQuotaExhausted;
   }
 
   // Pre-warm AI provider and detect quota exhaustion at boot
   public async warmup(): Promise<void> {
-    if (this.openai && !this.isQuotaExhausted) {
-      try {
-        await this.openai.chat.completions.create({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'ping' }],
-          max_tokens: 5
-        });
-      } catch (err: any) {
-        if (err?.code === 'insufficient_quota' || err?.status === 429 || err?.message?.includes('quota') || err?.message?.includes('credit')) {
-          this.isQuotaExhausted = true;
-          console.warn('[KnowledgeService] OpenAI quota exhausted. Switched to zero-latency built-in NLP engine.');
-        }
-      }
-    }
+    await llmRouter.warmupOpenAiQuotaCheck();
   }
 
   // Tokenize and clean text for lexical relevance (Full Unicode support for all languages)
@@ -478,11 +461,12 @@ class KnowledgeService {
     return sorted.slice(0, limit);
   }
 
-  // Answer customer query with fast voice-optimized response
+  // Answer customer query with fast voice-optimized RAG -> short AI Brain response
   public async answerQuery(
     query: string,
     history: Array<{ role: 'user' | 'assistant'; content: string }> = [],
-    customerContext?: CustomerContext
+    customerContext?: CustomerContext,
+    targetLanguage: string = 'en'
   ): Promise<GroundedResponse> {
     const t0 = Date.now();
     const trimmedQuery = query.trim();
@@ -522,17 +506,19 @@ class KnowledgeService {
       };
     }
 
-    // 0B. Customer responds affirmatively or confirms identity to call introduction
+    // 0B. Customer affirms intro only (let "what does kaira do / tell me about kaira" search Kovilpatti KB)
     if (
-      /\b(tell\s+me\s+(?:more\s+)?about\s+kaira|what\s+is\s+kaira|what\s+does\s+kaira\s+do|about\s+kaira)\b/i.test(cleanInput) ||
-      /^(yes\s+speaking|speaking|this\s+is\s+[\w\s]+|yes\s+it\s+is|it\s+is|good\s+time|i\s+can\s+talk|tell\s+me\s+more|go\s+ahead|sure\s+go\s+ahead)$/i.test(cleanInput) ||
+      /^(yes\s+speaking|speaking|this\s+is\s+[\w\s]+|yes\s+it\s+is|it\s+is|good\s+time|i\s+can\s+talk|go\s+ahead|sure\s+go\s+ahead)$/i.test(cleanInput) ||
       (isRespondingToCallIntro && /^(yes|yeah|yep|sure|ok|okay|alright|fine|sounds\s+good|hi|hello)(?:\s+speaking)?(?:\s*,\s*.*)?$/i.test(cleanInput))
     ) {
+      const lang = normalizeLangCode(targetLanguage);
       return {
-        answer: "Wonderful! How may I assist you with KAIRA's customer communication platform or support services today?",
+        answer: lang === 'tanglish'
+          ? 'Super! Kaira Technologies Kovilpatti pathi ungalukku enna details venum? Services, pricing, illana free SEO audit pathi sollattuma?'
+          : "Wonderful! How may I assist you with Kaira Technologies, Kovilpatti's digital marketing and web services today?",
         isGrounded: true,
         requiresTransfer: false,
-        sources: [{ id: 'kaira-overview', title: 'KAIRA Platform Overview', category: 'support' }],
+        sources: [{ id: 'kaira-kvp-company-overview', title: 'About Kaira Technologies Kovilpatti', category: 'company' }],
         confidence: 1.0,
         latencyMs: Date.now() - t0
       };
@@ -541,12 +527,15 @@ class KnowledgeService {
     // ---------------------------------------------------------
     // CONVERSATIONAL PLEASANTRIES (strictly when pure greeting/pleasantry)
     // ---------------------------------------------------------
-    const isPureGreeting = /^(hi|hello|hey|good\s+(morning|afternoon|evening)|howdy)(\s+(there|kaira|assistant))?$/i.test(cleanInput) ||
-      cleanInput === 'hi' || cleanInput === 'hello' || cleanInput === 'hey';
+    const isPureGreeting = /^(hi|hello|hey|vanakkam|vanakam|good\s+(morning|afternoon|evening)|howdy)(\s+(there|kaira|assistant|bro|mam|sir))?$/i.test(cleanInput) ||
+      cleanInput === 'hi' || cleanInput === 'hello' || cleanInput === 'hey' || cleanInput === 'vanakkam';
 
     if (isPureGreeting) {
+      const lang = normalizeLangCode(targetLanguage);
       return {
-        answer: "Hello! Welcome to KAIRA customer support. I am Kaira, your virtual support specialist. How may I assist you today?",
+        answer: lang === 'tanglish'
+          ? 'Vanakkam! Kaira Technologies, Kovilpatti-ku varaverkirom. Naan Kaira, unga AI assistant. Ungalukku eppadi help pannalam?'
+          : "Hello! Welcome to Kaira Technologies, Kovilpatti. I am Kaira, your AI assistant. How may I help you today?",
         isGrounded: true,
         requiresTransfer: false,
         sources: [],
@@ -895,13 +884,18 @@ class KnowledgeService {
     // Check if customer is asking for clarification / elaboration on previous turn
     const isClarificationRequest = /\b(elaborate|tell\s+me\s+more|explain\s+more|what\s+do\s+you\s+mean|can\s+you\s+clarify|details|more\s+info)\b/i.test(cleanInput);
 
+    // Expand Tanglish tokens for better RAG matching
+    const cleanLang = normalizeLangCode(targetLanguage);
+    const searchQuery = cleanLang === 'tanglish' ? expandTanglishForSearch(effectiveQuery) : effectiveQuery;
+
     // ---------------------------------------------------------
-    // PRIORITY 2: SEARCH APPROVED KNOWLEDGE BASE (100 Q&A PDF)
+    // PRIORITY 2: SEARCH APPROVED KNOWLEDGE BASE
     // ---------------------------------------------------------
-    let matches = await this.search(effectiveQuery);
+    let matches = await this.search(searchQuery);
     if (matches.length === 0 || matches[0].score < 0.60) {
       if (enrichedQuery !== effectiveQuery) {
-        const enrichedMatches = await this.search(enrichedQuery);
+        const enrichedSearch = cleanLang === 'tanglish' ? expandTanglishForSearch(enrichedQuery) : enrichedQuery;
+        const enrichedMatches = await this.search(enrichedSearch);
         if (enrichedMatches.length > 0 && (matches.length === 0 || enrichedMatches[0].score > matches[0].score)) {
           matches = enrichedMatches;
         }
@@ -920,105 +914,128 @@ class KnowledgeService {
       const userAskedTech = /\b(how\s+(?:does\s+)?(?:it|kaira|voice\s+agent)\s+work|behind\s+the\s+scenes|architecture|technology|webrtc|speech\s+recognition)\b/i.test(cleanInput);
 
       if (!isTechArchitectureAnswer || userAskedTech) {
-      const contextText = matches
-        .map(m => `Title: ${m.entry.title}\nCategory: ${m.entry.category}\nQuestion: ${m.entry.question || 'N/A'}\nAnswer: ${m.entry.answer || 'N/A'}\nDetails: ${m.entry.content}`)
-        .join('\n\n---\n\n');
+        // Compact RAG context (top 3 chunks capped to minimize AI Brain token cost)
+        const contextText = matches
+          .slice(0, 3)
+          .map((m, idx) => {
+            const snippet = (m.entry.answer || m.entry.content || '').replace(/\s+/g, ' ').trim().slice(0, 360);
+            return `[${idx + 1}] ${m.entry.title}: ${snippet}`;
+          })
+          .join('\n');
 
-      const conflictCheck = this.detectConflict(matches);
-      const mappedSources: GroundedSource[] = matches.map(m => ({
-        id: m.entry.id,
-        title: m.entry.title,
-        category: m.entry.category,
-        section: m.entry.section || 'General',
-        pageNumber: m.entry.pageNumber || 1,
-        documentTitle: m.entry.document?.title || 'Approved Knowledge Base',
-        documentFileName: m.entry.document?.fileName || 'Approved Document',
-        snippet: m.entry.answer || (m.entry.content ? m.entry.content.slice(0, 220) : '')
-      }));
+        const conflictCheck = this.detectConflict(matches);
+        const mappedSources: GroundedSource[] = matches.map(m => ({
+          id: m.entry.id,
+          title: m.entry.title,
+          category: m.entry.category,
+          section: m.entry.section || 'General',
+          pageNumber: m.entry.pageNumber || 1,
+          documentTitle: m.entry.document?.title || 'Approved Knowledge Base',
+          documentFileName: m.entry.document?.fileName || 'Approved Document',
+          snippet: m.entry.answer || (m.entry.content ? m.entry.content.slice(0, 220) : '')
+        }));
 
-      // Try OpenAI if available and not quota-exhausted
-      if (this.openai && !this.isQuotaExhausted) {
-        try {
-          const systemPrompt = `You are KAIRA's official AI voice agent speaking live with a customer over a phone call.
-Keep answers SHORT, DIRECT, CONVERSATIONAL and CRISP (1 to 2 sentences max).
-Do not use bullet points, markdown or long paragraphs. Speak naturally like a human phone agent.
+        const canSkipBrainForCost =
+          cleanLang === 'en' &&
+          !isClarificationRequest &&
+          !conflictCheck.isConflict &&
+          topMatch.score >= 0.80 &&
+          typeof topMatch.entry.answer === 'string' &&
+          topMatch.entry.answer.trim().length > 0 &&
+          topMatch.entry.answer.trim().length <= 240;
 
-APPROVED KNOWLEDGE BASE CONTEXT:
+        // Cost-saving fast path: high-confidence short FAQ needs 0 AI Brain tokens
+        if (canSkipBrainForCost) {
+          return {
+            answer: topMatch.entry.answer,
+            isGrounded: true,
+            requiresTransfer: false,
+            sources: mappedSources,
+            confidence: topMatch.score,
+            isConflict: false,
+            latencyMs: Date.now() - t0
+          };
+        }
+
+        // RAG -> AI Brain Short Summary: pass ONLY retrieved KB snippets & keep output <= 85 tokens
+        const langDirective = cleanLang === 'en'
+          ? 'Reply in English.'
+          : cleanLang === 'tanglish'
+            ? 'Reply naturally in Tanglish (conversational Tamil written in Roman English letters mixed with simple English terms, like Tamil speakers talk on calls, e.g., "Kaira Technologies Kovilpatti la website development ₹12,000 la irunthu start aguthu, 3 to 8 weeks agum."). NEVER reply in pure English only and NEVER use Tamil Unicode letters.'
+            : `Reply natively in language code '${cleanLang}' (never translate company names like KAIRA Technologies).`;
+
+        const ragPrompt = `You are Kaira, the AI assistant for Kaira Technologies, Kovilpatti. Summarize ONLY the retrieved RAG facts below into 1 to 2 crisp spoken sentences that directly answer the customer.
+${langDirective}
+Do not use markdown, bullets, or invent unverified info.
+
+RETRIEVED RAG FACTS:
 ${contextText}`;
 
-          const messages: any[] = [{ role: 'system', content: systemPrompt }];
-          if (history.length > 0) {
-            messages.push(...history.slice(-4));
-          }
-          messages.push({ role: 'user', content: trimmedQuery });
+        const brainReply = await llmRouter.generateShortReply({
+          systemPrompt: ragPrompt,
+          userQuery: trimmedQuery,
+          history,
+          maxTokens: 95,
+          temperature: 0.2
+        });
 
-          const completion = await this.openai.chat.completions.create({
-            model: 'gpt-4o-mini',
-            messages,
-            temperature: 0.2,
-            max_tokens: 80
-          });
-
-          const reply = completion.choices[0]?.message?.content?.trim();
-          if (reply && reply.length > 5) {
-            return {
-              answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${reply}` : reply,
-              isGrounded: true,
-              requiresTransfer: false,
-              sources: mappedSources,
-              confidence: topMatch.score,
-              isConflict: conflictCheck.isConflict,
-              latencyMs: Date.now() - t0
-            };
-          }
-        } catch (err: any) {
-          if (err?.code === 'insufficient_quota' || err?.status === 429) {
-            this.isQuotaExhausted = true;
-            console.warn('[KnowledgeService] OpenAI quota exhausted. Switching to zero-latency built-in NLP engine.');
-          }
+        if (brainReply?.text) {
+          return {
+            answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${brainReply.text}` : brainReply.text,
+            isGrounded: true,
+            requiresTransfer: false,
+            sources: mappedSources,
+            confidence: topMatch.score,
+            isConflict: conflictCheck.isConflict,
+            latencyMs: Date.now() - t0
+          };
         }
-      }
 
-      // If user requested clarification/more detail, provide the deeper content chunk
-      if (isClarificationRequest && topMatch.entry.content) {
-        const sentences = topMatch.entry.content.split(/[.\n]/).filter((s: string) => s.trim().length > 10);
-        const detailedAnswer = sentences.slice(0, 3).join('. ').trim() + '.';
-        return {
-          answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${detailedAnswer}` : detailedAnswer,
-          isGrounded: true,
-          requiresTransfer: false,
-          sources: mappedSources,
-          confidence: topMatch.score,
-          isConflict: conflictCheck.isConflict,
-          latencyMs: Date.now() - t0
-        };
-      }
+        // If user requested clarification/more detail, provide the deeper content chunk
+        if (isClarificationRequest && topMatch.entry.content) {
+          const sentences = topMatch.entry.content.split(/[.\n]/).filter((s: string) => s.trim().length > 10);
+          const rawDetailed = sentences.slice(0, 3).join('. ').trim() + '.';
+          const detailedAnswer = cleanLang === 'tanglish' ? toTanglishFallback(rawDetailed, topMatch.entry.id) : rawDetailed;
+          return {
+            answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${detailedAnswer}` : detailedAnswer,
+            isGrounded: true,
+            requiresTransfer: false,
+            sources: mappedSources,
+            confidence: topMatch.score,
+            isConflict: conflictCheck.isConflict,
+            latencyMs: Date.now() - t0
+          };
+        }
 
-      // Built-in zero-latency Grounded answer from official 100 Q&A
-      if (topMatch.entry.answer) {
-        return {
-          answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${topMatch.entry.answer}` : topMatch.entry.answer,
-          isGrounded: true,
-          requiresTransfer: false,
-          sources: mappedSources,
-          confidence: topMatch.score,
-          isConflict: conflictCheck.isConflict,
-          latencyMs: Date.now() - t0
-        };
-      } else if (topMatch.entry.content) {
-        const sentences = topMatch.entry.content.split(/[.\n]/).filter((s: string) => s.trim().length > 10);
-        const answer = sentences.slice(0, 2).join('. ').trim() + '.';
-        const rawAns = answer.length > 10 ? answer : topMatch.entry.content.slice(0, 200);
-        return {
-          answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${rawAns}` : rawAns,
-          isGrounded: true,
-          requiresTransfer: false,
-          sources: mappedSources,
-          confidence: topMatch.score,
-          isConflict: conflictCheck.isConflict,
-          latencyMs: Date.now() - t0
-        };
-      }
+        // Built-in zero-latency Grounded answer
+        if (topMatch.entry.answer) {
+          const finalAns = cleanLang === 'tanglish'
+            ? toTanglishFallback(topMatch.entry.answer, topMatch.entry.id)
+            : topMatch.entry.answer;
+          return {
+            answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${finalAns}` : finalAns,
+            isGrounded: true,
+            requiresTransfer: false,
+            sources: mappedSources,
+            confidence: topMatch.score,
+            isConflict: conflictCheck.isConflict,
+            latencyMs: Date.now() - t0
+          };
+        } else if (topMatch.entry.content) {
+          const sentences = topMatch.entry.content.split(/[.\n]/).filter((s: string) => s.trim().length > 10);
+          const answer = sentences.slice(0, 2).join('. ').trim() + '.';
+          const rawAns = answer.length > 10 ? answer : topMatch.entry.content.slice(0, 200);
+          const finalAns = cleanLang === 'tanglish' ? toTanglishFallback(rawAns, topMatch.entry.id) : rawAns;
+          return {
+            answer: conflictCheck.isConflict ? `⚠️ Conflicting Information: ${finalAns}` : finalAns,
+            isGrounded: true,
+            requiresTransfer: false,
+            sources: mappedSources,
+            confidence: topMatch.score,
+            isConflict: conflictCheck.isConflict,
+            latencyMs: Date.now() - t0
+          };
+        }
       }
     }
 
@@ -1032,7 +1049,9 @@ ${contextText}`;
     if (isCompanySpecificQuery) {
       await this.trackKnowledgeGap(trimmedQuery);
       return {
-        answer: "I apologize, but that specific company information is not currently available in our approved Knowledge Base. Would you like me to connect you with a human representative, or record a support inquiry for our team to follow up?",
+        answer: cleanLang === 'tanglish'
+          ? 'Mannikkavum, antha specific info ippo enga Knowledge Base la illai. Venumna team member kitta connect pannattuma, illana +91 6379430293 ku call pannalam?'
+          : "I apologize, but that specific company information is not currently available in our approved Knowledge Base. Would you like me to connect you with a human representative, or record a support inquiry for our team to follow up?",
         isGrounded: false,
         requiresTransfer: false,
         sources: [],
@@ -1044,42 +1063,30 @@ ${contextText}`;
     // ---------------------------------------------------------
     // PRIORITY 3: GENERAL QUESTIONS (World Knowledge, Tech, Math, etc.)
     // ---------------------------------------------------------
-    // Try OpenAI for general question answering if active
-    if (this.openai && !this.isQuotaExhausted) {
-      try {
-        const systemPrompt = `You are KAIRA's official AI voice agent speaking on a phone call.
-Answer the customer's general question helpfully, politely and concisely (1 to 2 sentences max).
-Do not guess or fabricate private corporate details.`;
-
-        const messages: any[] = [{ role: 'system', content: systemPrompt }];
-        if (history.length > 0) {
-          messages.push(...history.slice(-4));
-        }
-        messages.push({ role: 'user', content: trimmedQuery });
-
-        const completion = await this.openai.chat.completions.create({
-          model: 'gpt-4o-mini',
-          messages,
-          temperature: 0.3,
-          max_tokens: 80
-        });
-
-        const reply = completion.choices[0]?.message?.content?.trim();
-        if (reply && reply.length > 5) {
-          return {
-            answer: reply,
-            isGrounded: false,
-            requiresTransfer: false,
-            sources: [],
-            confidence: 0.85,
-            latencyMs: Date.now() - t0
-          };
-        }
-      } catch (err: any) {
-        if (err?.code === 'insufficient_quota' || err?.status === 429) {
-          this.isQuotaExhausted = true;
-        }
-      }
+    const generalLangRule = cleanLang === 'tanglish'
+      ? 'Reply naturally in Tanglish (conversational Tamil words in Roman English letters mixed with simple English terms, NEVER English-only).'
+      : cleanLang === 'en'
+        ? 'Reply in concise English.'
+        : `Reply in language code '${cleanLang}'.`;
+    const generalReply = await llmRouter.generateShortReply({
+      systemPrompt: `You are Kaira, AI assistant for Kaira Technologies, Kovilpatti speaking on a phone call.
+Answer the customer's question helpfully, politely and concisely (1 to 2 sentences max).
+${generalLangRule}
+Do not guess or fabricate private corporate details.`,
+      userQuery: trimmedQuery,
+      history,
+      maxTokens: 90,
+      temperature: 0.3
+    });
+    if (generalReply?.text) {
+      return {
+        answer: generalReply.text,
+        isGrounded: false,
+        requiresTransfer: false,
+        sources: [],
+        confidence: 0.85,
+        latencyMs: Date.now() - t0
+      };
     }
 
     // General Tech Definitions

@@ -42,6 +42,7 @@ export class VoiceOutputController {
   private audioUnlocked: boolean = false;
   private cachedVoices: SpeechSynthesisVoice[] = [];
   private recentUtterances: Array<{ text: string; timestamp: number }> = [];
+  private activeAudioElements: Set<HTMLAudioElement> = new Set();
 
   private constructor() {
     if (typeof window !== 'undefined') {
@@ -282,26 +283,37 @@ export class VoiceOutputController {
     this.isCurrentlySpeaking = false;
     this.currentSpokenText = '';
 
-    // 1. Terminate server audio element
+    // 1. Terminate all server audio elements immediately
     if (this.currentAudio) {
+      this.activeAudioElements.add(this.currentAudio);
+      this.currentAudio = null;
+    }
+    for (const audio of this.activeAudioElements) {
       try {
-        this.currentAudio.onplay = null;
-        this.currentAudio.onended = null;
-        this.currentAudio.onerror = null;
-        this.currentAudio.pause();
-        this.currentAudio.currentTime = 0;
-        this.currentAudio.src = '';
-        this.currentAudio.removeAttribute('src');
+        audio.onplay = null;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
+        audio.currentTime = 0;
+        audio.src = '';
+        audio.removeAttribute('src');
+        audio.load();
       } catch (err) {
         console.debug('[VoiceOutput] Audio pause fallback:', err);
       }
-      this.currentAudio = null;
     }
+    this.activeAudioElements.clear();
 
-    // 2. Terminate Web Speech API Synthesis
+    // 2. Terminate Web Speech API Synthesis (with Chromium pause+cancel race safeguard)
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       try {
+        window.speechSynthesis.pause();
         window.speechSynthesis.cancel();
+        setTimeout(() => {
+          if (!this.isCurrentlySpeaking) {
+            try { window.speechSynthesis.cancel(); } catch { }
+          }
+        }, 25);
       } catch (err) {
         console.debug('[VoiceOutput] Synth cancel fallback:', err);
       }
@@ -373,8 +385,8 @@ export class VoiceOutputController {
       this.isCurrentlySpeaking = true;
       this.currentSpokenText = cleanText;
 
-      const rawLang = (options.langCode || 'en').toLowerCase().slice(0, 2);
-      const targetLang = rawLang;
+      const rawOptLang = (options.langCode || 'en').toLowerCase().trim();
+      const targetLang = rawOptLang === 'tanglish' ? 'tanglish' : rawOptLang.slice(0, 2);
 
       // Primary Engine: High-fidelity Server-generated Audio Stream (MP3)
       const audioUrl = `/api/voice/tts?text=${encodeURIComponent(cleanText)}&lang=${targetLang}`;
@@ -382,6 +394,7 @@ export class VoiceOutputController {
       audio.crossOrigin = 'anonymous';
       audio.src = audioUrl;
       this.currentAudio = audio;
+      this.activeAudioElements.add(audio);
       audio.volume = options.volume !== undefined ? options.volume : this.currentVolume;
       audioDeviceManager.applySpeakerToAudioElement(audio);
 
@@ -393,6 +406,7 @@ export class VoiceOutputController {
       let hasFallenBack = false;
 
       const finish = () => {
+        this.activeAudioElements.delete(audio);
         if (this.currentPlaybackId !== playbackId) return;
         if (!hasResolved) {
           hasResolved = true;
@@ -405,6 +419,7 @@ export class VoiceOutputController {
       };
 
       const triggerFallback = (reason: string, err: any) => {
+        this.activeAudioElements.delete(audio);
         if (this.currentPlaybackId !== playbackId) return;
         if (hasFallenBack || hasResolved) return;
         hasFallenBack = true;
@@ -434,7 +449,15 @@ export class VoiceOutputController {
       };
 
       audio.onplay = () => {
-        if (this.currentPlaybackId !== playbackId) return;
+        if (this.currentPlaybackId !== playbackId) {
+          try {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          } catch { }
+          this.activeAudioElements.delete(audio);
+          return;
+        }
         if (!hasStarted) {
           hasStarted = true;
           options.onStart?.();
@@ -497,6 +520,7 @@ export class VoiceOutputController {
 
       const bcp47Map: Record<string, string> = {
         en: 'en-US',
+        tanglish: 'en-IN',
         ta: 'ta-IN',
         te: 'te-IN',
         ml: 'ml-IN',

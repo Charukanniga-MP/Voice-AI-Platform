@@ -5,8 +5,23 @@ import {
   OutboundCallResult,
   CallStatusUpdate,
   TelephonyProviderStatus,
+  TelephonyPricingProfile,
   CallLifecycleStatus
 } from './types.js';
+
+export const TWILIO_PRICING: TelephonyPricingProfile = {
+  ratePerMinInr: 4.0,
+  ratePerMinMaxInr: 6.0,
+  rateDisplay: '~₹4.00 – ₹6.00/min',
+  costPerHourInr: 240,
+  costPerHourMaxInr: 360,
+  costPerHourDisplay: '~₹240 – ₹360 / hour',
+  audioStreamingFree: false,
+  audioStreamingCostPerMinInr: 0.34,
+  audioStreamingDisplay: '+ ~$0.004/min (Twilio Media Streams)',
+  fixedCostsDisplay: '+ ~$1.15/mo for a US number + ~$0.004/min if using Twilio Media Streams',
+  gstPercent: 0
+};
 
 /**
  * Twilio Telephony Provider
@@ -73,6 +88,7 @@ export class TwilioTelephonyProvider implements ITelephonyProvider {
       callerIdStatus: callerId ? 'configured' : 'missing',
       browserCallingStatus: configured ? 'enabled' : 'not_enabled',
       realCallingStatus: configured ? 'ready' : 'simulation_mode',
+      pricing: TWILIO_PRICING,
       details: {
         hasAppSid: !!process.env.TWILIO_TWIML_APP_SID,
         hasApiKey: !!process.env.TWILIO_API_KEY

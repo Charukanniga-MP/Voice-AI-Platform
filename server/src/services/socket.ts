@@ -4,6 +4,7 @@ import { prisma } from '../db.js';
 import { getJwtSecret } from '../middleware/auth.js';
 import { knowledgeService, FALLBACK_MESSAGE } from './knowledge.js';
 import { translationService, SUPPORTED_LANGUAGES } from './translation.js';
+import { normalizeLangCode } from '../utils/tanglish.js';
 import { sentimentService } from './sentiment.js';
 import { callIntelligenceService } from './callIntelligence.js';
 import { conversationAnalysisService } from './conversationAnalysis.service.js';
@@ -1068,7 +1069,7 @@ export function initSocketServer(io: SocketIOServer) {
         const cleanDisplayName = resolvedCustomerName.replace(/\s*\((?:customer|client|user)\)/i, '').trim();
 
         const isNewCall = !call;
-        const callLang = data.language || 'en';
+        const callLang = normalizeLangCode(data.language);
 
         if (!call) {
           call = await prisma.callRecord.create({
@@ -1111,9 +1112,9 @@ export function initSocketServer(io: SocketIOServer) {
           cleanDisplayName.toLowerCase() !== 'undefined'
         );
 
-        let greeting: string = conversationalIntelligenceService.getInitialGreeting(hasSpecificName ? cleanDisplayName : undefined);
+        let greeting: string = conversationalIntelligenceService.getInitialGreeting(hasSpecificName ? cleanDisplayName : undefined, callLang);
 
-        if (callLang !== 'en') {
+        if (callLang !== 'en' && callLang !== 'tanglish') {
           greeting = await translationService.translateText(greeting, callLang, 'en');
         }
 
@@ -1294,11 +1295,16 @@ export function initSocketServer(io: SocketIOServer) {
       }
     });
 
-    // 7B. Change language during active call
-    socket.on('call:change_language', async (data: { callId: string; language: string }) => {
+    // 7B. Change language during active call (accept both call:change_language and call:set_language)
+    const handleChangeCallLanguage = async (data: { callId: string; language: string }) => {
       try {
-        const normLang = (data.language || 'en').toLowerCase().slice(0, 2);
+        const normLang = normalizeLangCode(data.language);
         console.log(`[CallLanguage] Changing language for call ${data.callId} to: ${normLang}`);
+
+        const activeSession = callSessions.get(data.callId);
+        if (activeSession) {
+          activeSession.language = normLang;
+        }
 
         await prisma.callRecord.updateMany({
           where: { callId: data.callId },
@@ -1313,7 +1319,9 @@ export function initSocketServer(io: SocketIOServer) {
       } catch (err) {
         console.error('[CallLanguage] Error updating language:', err);
       }
-    });
+    };
+    socket.on('call:change_language', handleChangeCallLanguage);
+    socket.on('call:set_language', handleChangeCallLanguage);
 
     // 7C. Real-Time Streaming Speech-to-Text Pipeline (Deepgram / Google / Azure / Audio Telemetry)
     socket.on('stt:start_stream', async (data: { callId: string; language?: string; sampleRate?: number }) => {
@@ -1513,7 +1521,14 @@ export function initSocketServer(io: SocketIOServer) {
           return;
         }
 
-        const callLang = data.language || call.language || 'en';
+        const detectedQueryLang = translationService.detectLanguage(queryText);
+        let callLang = normalizeLangCode(data.language || session?.language || call.language || 'en');
+        if (detectedQueryLang === 'tanglish' || (detectedQueryLang !== 'en' && callLang === 'en')) {
+          callLang = detectedQueryLang;
+        }
+        if (session) {
+          session.language = callLang;
+        }
 
         // 0A. Check if session is awaiting callback confirmation from caller
         if (session?.awaitingCallbackConfirmation) {

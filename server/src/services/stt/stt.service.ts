@@ -1,4 +1,5 @@
 import { DeepgramSttProvider } from './deepgram.provider.js';
+import { WhisperSttProvider } from './whisper.provider.js';
 import { ISttProvider, ISttStream, SttConfig, SttTranscriptEvent } from './types.js';
 
 export interface AudioQualityMetrics {
@@ -20,6 +21,7 @@ export class SttService {
 
   constructor() {
     this.registerProvider(new DeepgramSttProvider());
+    this.registerProvider(new WhisperSttProvider());
   }
 
   public registerProvider(provider: ISttProvider): void {

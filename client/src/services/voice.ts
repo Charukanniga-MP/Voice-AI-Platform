@@ -10,6 +10,7 @@ import { voiceOutputController } from './voiceOutputController.js';
 
 export const LANGUAGE_BCP47: Record<string, string> = {
   en: 'en-IN',
+  tanglish: 'en-IN',
   ta: 'ta-IN',
   te: 'te-IN',
   ml: 'ml-IN',
@@ -32,11 +33,18 @@ export const LANGUAGE_BCP47: Record<string, string> = {
   vi: 'vi-VN'
 };
 
+export function normalizeClientLangCode(code?: string): string {
+  const lower = (code || 'en').toLowerCase().trim();
+  if (lower === 'tanglish' || lower === 'ta-en' || lower === 'en-ta') return 'tanglish';
+  return lower.slice(0, 2) || 'en';
+}
+
 export class VoiceService {
   private recognition: any = null;
   private isListening: boolean = false;
   private isActuallyRunning: boolean = false;
   private currentLang: string = 'en-US';
+  private activeLangCode: string = 'en';
   private vadTimer: any = null;
   private lastInterimTranscript: string = '';
   private lastFinalUtterance: { text: string; timestamp: number } = { text: '', timestamp: 0 };
@@ -80,8 +88,18 @@ export class VoiceService {
       return 'hi';
     }
 
-    const lower = trimmed.toLowerCase();
+    const lower = trimmed.toLowerCase().replace(/[.,!?'"():;]+/g, ' ').replace(/\s+/g, ' ').trim();
     const words = lower.split(/\s+/).filter(w => w.length >= 2);
+    if (words.length === 0) return null;
+
+    // 1B. Tanglish detection (Romanized Tamil / Tamil + English code-mixed speech)
+    const unambiguousTamilWords = /\b(vanakkam|vanakam|sollunga|solunga|eppadi|epdi|epadi|evlo|evvalavu|ungaloda|ungalukku|ungaluku|engaluku|engalukku|irukku|iruku|irukka|iruka|irukinga|irukkeenga|irukum|pannunga|pannuvigala|pannuveengala|pannuvangala|pannalam|panlam|pannirukinga|panringa|panranga|kidaikuma|kedaikuma|tharuvingala|kudukuringala|theriyuma|theriyathu|theriyadhu|pesalama|pesanum|pesunga|venum|vendum|vendaam|vendam|konjam|nandri|nanri|kandippa|nichayama|mudiyum|mudiyuma|mudiyathu|mudiyadhu|niruthunga|mugavari|kattanam|kovilpatti\s+la)\b/i;
+    const tamilSupportWords = /\b(unga|engal|namma|nama|enaku|enakku|namakku|namaku|enga|enge|enna|ethuku|edhuku|eppo|eppothu|yaaru|aagum|agum|panna|pathi|paththi|illa|illai|aama|ama|romba|nalla|seri|sari|parunga|paarunga|vandhu|vanthu|irunga|vaanga|vanga|ponga|athu|adhu|ithu|idhu|ippo|naanga|neenga|avanga|la|da|di|bro|anna|akka)\b/gi;
+    const tamilSupportMatches = lower.match(tamilSupportWords) || [];
+    if (unambiguousTamilWords.test(lower) || tamilSupportMatches.length >= 2) {
+      return 'tanglish';
+    }
+
     // Never switch language from a single Latin word to prevent greeting-triggered false switches
     if (words.length < 2) return null;
 
@@ -96,7 +114,6 @@ export class VoiceService {
     if (/\b(xin\s+ch[aà]o|c[aá]m\s+[oơ]n|l[aà]m\s+[oơ]n)\b/.test(lower)) return 'vi';
 
     // 3. Multi-word transliterated Indian patterns (require at least 2 distinct language tokens)
-    if (/\b(vanakkam|solunga|eppadi|ungalukku|nandri)\b/.test(lower) && /\b(ennudaiya|thaniya|thirumba|irukku|panriga)\b/.test(lower)) return 'ta';
     if (/\b(namaste|kaise|kripya|madad|bataiye)\b/.test(lower) && /\b(apka|samajh|kahiye|chahiye|karein)\b/.test(lower)) return 'hi';
     if (/\b(namaskaramu|ela|unnaru|dhanyavadalu|meeru)\b/.test(lower) && /\b(sahayam|cheyandi|undi|kavali)\b/.test(lower)) return 'te';
     if (/\b(namaskara|hegidira|dhanyavada|enu|nimma)\b/.test(lower) && /\b(sahaya|madi|beku|ide)\b/.test(lower)) return 'kn';
@@ -123,8 +140,12 @@ export class VoiceService {
   }
 
   public setLanguage(langCode: string) {
-    const raw = (langCode || 'en').toLowerCase().slice(0, 2);
+    const raw = normalizeClientLangCode(langCode);
+    this.activeLangCode = raw;
     const bcp47 = LANGUAGE_BCP47[raw] || `${raw}-${raw.toUpperCase()}`;
+    if (this.currentLang === bcp47) {
+      return;
+    }
     this.currentLang = bcp47;
 
     if (this.recognition) {
@@ -151,6 +172,10 @@ export class VoiceService {
   // Check if AI voice is currently playing
   public isSpeaking(): boolean {
     return voiceOutputController.isSpeaking();
+  }
+
+  public getIsListening(): boolean {
+    return this.isListening;
   }
 
   // Ensure speech recognition is actively listening (called right after AI speaks)
@@ -265,7 +290,7 @@ export class VoiceService {
       // Automatic Language Identification from live speech
       if (spokenText) {
         const detected = this.detectScriptLanguage(spokenText);
-        if (detected && detected !== this.currentLang.slice(0, 2) && this.onLanguageDetected) {
+        if (detected && detected !== this.activeLangCode && this.onLanguageDetected) {
           this.onLanguageDetected(detected);
         }
       }
@@ -461,7 +486,7 @@ export class VoiceService {
     onStartAudio?: () => void,
     responseId?: string
   ): Promise<void> {
-    const rawLang = (langCode || this.currentLang.slice(0, 2) || 'en').toLowerCase().slice(0, 2);
+    const rawLang = normalizeClientLangCode(langCode || this.activeLangCode || 'en');
     return voiceOutputController.play(text, {
       responseId,
       langCode: rawLang,
@@ -504,14 +529,15 @@ export class VoiceService {
       if (socket && socket.connected) {
         socket.emit('stt:start_stream', {
           callId,
-          language: this.currentLang.slice(0, 2),
+          language: this.activeLangCode,
           encoding: 'linear16',
           sampleRate: 16000
         });
       }
 
       this.processorNode.onaudioprocess = (e: AudioProcessingEvent) => {
-        if (!this.isListening || this.isSpeaking()) return;
+        // Keep microphone audio streaming even during AI speech so Server STT detects barge-in
+        if (!this.isListening) return;
 
         const inputBuffer = e.inputBuffer.getChannelData(0);
         if (!inputBuffer || inputBuffer.length === 0) return;
@@ -594,9 +620,16 @@ export class VoiceService {
 
     socket.on('stt:interim', (data: { callId: string; transcript?: string; text?: string; confidence?: number }) => {
       if (this.streamingCallId && data.callId !== this.streamingCallId) return;
-      if (this.isSpeaking()) return;
       const text = (data.transcript || data.text || '').trim();
       if (!text) return;
+      if (voiceOutputController.isAcousticEcho(text)) return;
+      if (this.isSpeaking() && text.length >= 2) {
+        console.log(`[VoiceService] 🛑 Server STT interim barge-in ("${text}"). Halting voice output.`);
+        this.cancelSpeech();
+        if (this.onInterruption) {
+          this.onInterruption(text);
+        }
+      }
       this.serverSttActive = true;
       if (this.activeOnResult) {
         this.activeOnResult(text, false);
@@ -605,9 +638,16 @@ export class VoiceService {
 
     socket.on('stt:final', (data: { callId: string; transcript?: string; text?: string; confidence?: number }) => {
       if (this.streamingCallId && data.callId !== this.streamingCallId) return;
-      if (this.isSpeaking()) return;
       const text = (data.transcript || data.text || '').trim();
       if (!text || text.length < 2) return;
+      if (voiceOutputController.isAcousticEcho(text)) return;
+      if (this.isSpeaking()) {
+        console.log(`[VoiceService] 🛑 Server STT final barge-in ("${text}"). Halting voice output.`);
+        this.cancelSpeech();
+        if (this.onInterruption) {
+          this.onInterruption(text);
+        }
+      }
       this.serverSttActive = true;
       const utteranceId = 'stt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
       if (this.activeOnResult) {

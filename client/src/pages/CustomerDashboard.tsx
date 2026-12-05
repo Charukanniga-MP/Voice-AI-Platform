@@ -729,9 +729,9 @@ export const CustomerDashboard: React.FC = () => {
       const roundTrip = speechEndTimeRef.current ? (Date.now() - speechEndTimeRef.current) : (data.latency?.totalRoundTripMs || data.latency?.aiMs || 0);
       setLiveLatency(roundTrip);
 
-      // Check turn supersession: if response belongs to an interrupted older turn, drop it
-      if (data.turnId && data.turnId < activeTurnIdRef.current) {
-        console.log(`[Customer] Ignored superseded AI response (turn ${data.turnId} < active ${activeTurnIdRef.current})`);
+      // Check turn supersession or active customer interruption: drop stale AI response immediately
+      if ((data.turnId && data.turnId < activeTurnIdRef.current) || conversationStateRef.current === 'INTERRUPTED') {
+        console.log(`[Customer] Ignored superseded/interrupted AI response (turn ${data.turnId} vs active ${activeTurnIdRef.current}, state ${conversationStateRef.current})`);
         return;
       }
 
@@ -748,9 +748,13 @@ export const CustomerDashboard: React.FC = () => {
       lastAiSpokenTimeRef.current = Date.now();
       voiceOutputController.recordUtterance(data.answer);
 
-      // Keep speech recognition listening during AI playback for barge-in detection
+      // Keep speech recognition active without restarting an already running listener
       if (callStatusRef.current === 'active_ai') {
-        startSpeechRecognition(callIdRef.current || '', false);
+        if (voiceService.getIsListening()) {
+          voiceService.ensureListening();
+        } else {
+          startSpeechRecognition(callIdRef.current || '', false);
+        }
       }
 
       setTranscripts(prev => {
@@ -1035,13 +1039,14 @@ export const CustomerDashboard: React.FC = () => {
   };
 
   const startSpeechRecognition = (activeCallId: string, isHumanCall: boolean = false) => {
-    voiceService.setLanguage(selectedLanguage);
+    voiceService.setLanguage(selectedLanguageRef.current);
 
     // Auto-detect customer's spoken language in real-time
     voiceService.onLanguageDetected = (langCode: string) => {
-      if (!isHumanCall && langCode && langCode in SUPPORTED_LANGUAGES && langCode !== selectedLanguage) {
+      if (!isHumanCall && langCode && langCode in SUPPORTED_LANGUAGES && langCode !== selectedLanguageRef.current) {
         console.log(`[Customer] Spoken language auto-detected: ${langCode}. Syncing session.`);
         setSelectedLanguage(langCode as LanguageCode);
+        selectedLanguageRef.current = langCode as LanguageCode;
         voiceService.setLanguage(langCode);
         const socket = getSocket();
         socket.emit('call:set_language', { callId: activeCallId, language: langCode });
@@ -1089,10 +1094,11 @@ export const CustomerDashboard: React.FC = () => {
 
       // Check text for multi-language script auto-detection
       const detected = isHumanCall ? null : voiceService.detectScriptLanguage(trimmed);
-      let currentActiveLang = selectedLanguage;
-      if (detected && detected in SUPPORTED_LANGUAGES && detected !== selectedLanguage) {
+      let currentActiveLang = selectedLanguageRef.current;
+      if (detected && detected in SUPPORTED_LANGUAGES && detected !== selectedLanguageRef.current) {
         currentActiveLang = detected as LanguageCode;
         setSelectedLanguage(detected as LanguageCode);
+        selectedLanguageRef.current = detected as LanguageCode;
         voiceService.setLanguage(detected);
         const socket = getSocket();
         socket.emit('call:set_language', { callId: activeCallId, language: detected });
@@ -1101,8 +1107,8 @@ export const CustomerDashboard: React.FC = () => {
       // --- CENTRALIZED ACOUSTIC ECHO SUPPRESSION & INTELLIGENT BARGE-IN ---
       const isAiEcho = voiceOutputController.isAcousticEcho(trimmed);
 
-      // Natural Voice Interruption (Barge-in): only if AI is speaking AND NOT an echo
-      if (!isHumanCall && trimmed.length > 0 && (aiIsSpeakingRef.current || (typeof window !== 'undefined' && window.speechSynthesis?.speaking))) {
+      // Natural Voice Interruption (Barge-in): if voice playback is active AND NOT an echo
+      if (!isHumanCall && trimmed.length > 0 && (aiIsSpeakingRef.current || voiceOutputController.isSpeaking() || (typeof window !== 'undefined' && window.speechSynthesis?.speaking))) {
         if (!isAiEcho) {
           console.log('[CustomerDashboard] Genuine barge-in speech detected:', trimmed);
           voiceOutputController.interrupt();

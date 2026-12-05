@@ -1,5 +1,6 @@
 export type LanguageCode =
   | 'en'
+  | 'tanglish'
   | 'ta'
   | 'te'
   | 'ml'
@@ -26,6 +27,7 @@ export type LanguageCode =
 
 export const SUPPORTED_LANGUAGES: Record<LanguageCode, { name: string; nativeName: string; bcp47: string }> = {
   en: { name: 'English', nativeName: 'English', bcp47: 'en-US' },
+  tanglish: { name: 'Tanglish', nativeName: 'Tanglish (தமிழ் + Eng)', bcp47: 'en-IN' },
   ta: { name: 'Tamil', nativeName: 'தமிழ்', bcp47: 'ta-IN' },
   te: { name: 'Telugu', nativeName: 'తెలుగు', bcp47: 'te-IN' },
   ml: { name: 'Malayalam', nativeName: 'മലയാളം', bcp47: 'ml-IN' },

@@ -4,8 +4,23 @@ import {
   OutboundCallResult,
   CallStatusUpdate,
   TelephonyProviderStatus,
+  TelephonyPricingProfile,
   CallLifecycleStatus
 } from './types.js';
+
+export const EXOTEL_PRICING: TelephonyPricingProfile = {
+  ratePerMinInr: 0.4,
+  ratePerMinMaxInr: 0.8,
+  rateDisplay: '~₹0.40 – ₹0.80/min',
+  costPerHourInr: 24,
+  costPerHourMaxInr: 48,
+  costPerHourDisplay: '~₹24 – ₹48 / hour',
+  audioStreamingFree: false,
+  audioStreamingCostPerMinInr: 0,
+  audioStreamingDisplay: 'Prepaid bundle / AgentStream',
+  fixedCostsDisplay: 'Prepaid credit bundles (starting ~₹9,999 for 5 months) + 18% GST',
+  gstPercent: 18
+};
 
 /**
  * Exotel Telephony Provider for Indian PSTN Mobile Calling
@@ -107,6 +122,7 @@ export class ExotelTelephonyProvider implements ITelephonyProvider {
       callerIdStatus: hasCaller ? 'configured' : 'missing',
       browserCallingStatus: 'not_enabled',
       realCallingStatus: realCalling,
+      pricing: EXOTEL_PRICING,
       details: {
         subdomain: this.subdomain,
         accountSidConfigured: !!this.accountSid,
@@ -162,6 +178,9 @@ export class ExotelTelephonyProvider implements ITelephonyProvider {
     params.append('StatusCallback', callbackUrl);
     params.append('StatusCallbackEvents[0]', 'terminal');
 
+    if (req.customData?.exotelAppUrl || process.env.EXOTEL_APP_URL) {
+      params.append('Url', req.customData?.exotelAppUrl || process.env.EXOTEL_APP_URL!);
+    }
     if (req.customData) {
       params.append('CustomField', JSON.stringify(req.customData));
     }

@@ -91,6 +91,9 @@ const AgentDashboard = lazy(() =>
 const AdminDashboard = lazy(() =>
   import('./pages/AdminDashboard.js').then(module => ({ default: module.AdminDashboard }))
 );
+const PublicTalkPage = lazy(() =>
+  import('./pages/PublicTalk.js').then(module => ({ default: module.PublicTalkPage }))
+);
 
 const RoleLoader: React.FC<{ roleName: string }> = ({ roleName }) => (
   <div className="flex-1 flex flex-col items-center justify-center p-12 min-h-[400px]">
@@ -116,14 +119,23 @@ const checkIsResetRoute = (): boolean => {
   );
 };
 
+const checkIsTalkRoute = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname.toLowerCase();
+  const search = new URLSearchParams(window.location.search);
+  return path === '/talk' || path.startsWith('/talk/') || search.get('view') === 'talk' || search.get('mode') === 'talk';
+};
+
 const MainApp: React.FC = () => {
   const { user, isLoading } = useAuth();
   const [_currentRoleView, setCurrentRoleView] = useState<string | null>(null);
   const [isResetView, setIsResetView] = useState<boolean>(checkIsResetRoute);
+  const [isTalkView, setIsTalkView] = useState<boolean>(checkIsTalkRoute);
 
   useEffect(() => {
     const handleUrlChange = () => {
       setIsResetView(checkIsResetRoute());
+      setIsTalkView(checkIsTalkRoute());
     };
     window.addEventListener('popstate', handleUrlChange);
     window.addEventListener('hashchange', handleUrlChange);
@@ -155,6 +167,20 @@ const MainApp: React.FC = () => {
           setIsResetView(false);
         }}
       />
+    );
+  }
+
+  // Option A/B Public "Talk to Agent" route (₹0 browser call without requiring customer login)
+  if (isTalkView) {
+    return (
+      <Suspense fallback={<RoleLoader roleName="Public Talk to Agent" />}>
+        <PublicTalkPage
+          onGoToLogin={() => {
+            window.history.pushState({}, document.title, '/');
+            setIsTalkView(false);
+          }}
+        />
+      </Suspense>
     );
   }
 

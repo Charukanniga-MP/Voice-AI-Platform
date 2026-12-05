@@ -1,8 +1,22 @@
 /**
  * Telephony Provider Abstraction Interface
- * Enables KAIRA to support multiple telephony backends (Exotel, Twilio, Mock)
+ * Enables KAIRA to support multiple telephony backends (Plivo, Exotel, Twilio, Mock)
  * without rewriting the call workflow or UI logic.
  */
+
+export interface TelephonyPricingProfile {
+  ratePerMinInr: number;
+  ratePerMinMaxInr?: number;
+  rateDisplay: string;
+  costPerHourInr: number;
+  costPerHourMaxInr?: number;
+  costPerHourDisplay: string;
+  audioStreamingFree: boolean;
+  audioStreamingCostPerMinInr: number;
+  audioStreamingDisplay: string;
+  fixedCostsDisplay: string;
+  gstPercent: number;
+}
 
 export interface OutboundCallRequest {
   destinationNumber: string; // E.164 formatted (+91XXXXXXXXXX)
@@ -64,6 +78,7 @@ export interface TelephonyProviderStatus {
   callerIdStatus?: 'configured' | 'missing';
   browserCallingStatus?: 'enabled' | 'not_enabled';
   realCallingStatus?: 'ready' | 'activation_required' | 'simulation_mode';
+  pricing?: TelephonyPricingProfile;
 }
 
 export interface ITelephonyProvider {

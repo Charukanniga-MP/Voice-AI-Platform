@@ -7,8 +7,10 @@ import {
   OutboundCallRequest,
   OutboundCallResult,
   CallStatusUpdate,
-  TelephonyProviderStatus
+  TelephonyProviderStatus,
+  TelephonyPricingProfile
 } from './telephony/types.js';
+import { PlivoTelephonyProvider } from './telephony/PlivoProvider.js';
 import { ExotelTelephonyProvider } from './telephony/ExotelProvider.js';
 import { TwilioTelephonyProvider } from './telephony/TwilioProvider.js';
 import { MockTelephonyProvider } from './telephony/MockProvider.js';
@@ -29,6 +31,7 @@ export const TWILIO_VOICE_MAP: Record<string, { voice: any; bcp47: string }> = {
 
 class TelephonyService {
   private activeProvider: ITelephonyProvider;
+  private plivoProvider: PlivoTelephonyProvider;
   private exotelProvider: ExotelTelephonyProvider;
   private twilioProvider: TwilioTelephonyProvider;
   private mockProvider: MockTelephonyProvider;
@@ -38,6 +41,7 @@ class TelephonyService {
   private readonly COOLDOWN_MS = 10_000;
 
   constructor() {
+    this.plivoProvider = new PlivoTelephonyProvider();
     this.exotelProvider = new ExotelTelephonyProvider();
     this.twilioProvider = new TwilioTelephonyProvider();
     this.mockProvider = new MockTelephonyProvider();
@@ -49,6 +53,9 @@ class TelephonyService {
   private selectProvider(): ITelephonyProvider {
     const requested = (process.env.TELEPHONY_PROVIDER || '').trim().toLowerCase();
 
+    if (requested === 'plivo') {
+      return this.plivoProvider;
+    }
     if (requested === 'exotel') {
       return this.exotelProvider;
     }
@@ -59,7 +66,10 @@ class TelephonyService {
       return this.mockProvider;
     }
 
-    // Auto-detect based on configured credentials
+    // Auto-detect based on configured credentials (lowest India cost first: Plivo -> Exotel -> Twilio)
+    if (this.plivoProvider.isConfigured()) {
+      return this.plivoProvider;
+    }
     if (this.exotelProvider.isConfigured()) {
       return this.exotelProvider;
     }
@@ -67,18 +77,87 @@ class TelephonyService {
       return this.twilioProvider;
     }
 
-    // Default to Exotel in India environments, falling back to mock simulator
-    return this.exotelProvider.isConfigured() ? this.exotelProvider : this.mockProvider;
+    // Default to Plivo (lowest India rate ~₹0.38/min + free audio streaming) when unconfigured or explicitly requested
+    return this.plivoProvider;
   }
 
   public getProvider(): ITelephonyProvider {
     return this.activeProvider;
   }
 
-  public setProvider(providerName: 'exotel' | 'twilio' | 'mock'): void {
-    if (providerName === 'exotel') this.activeProvider = this.exotelProvider;
+  public getProviderByName(name?: string): ITelephonyProvider {
+    const clean = (name || '').trim().toLowerCase();
+    if (clean === 'plivo') return this.plivoProvider;
+    if (clean === 'exotel') return this.exotelProvider;
+    if (clean === 'twilio') return this.twilioProvider;
+    if (clean === 'mock') return this.mockProvider;
+    return this.activeProvider;
+  }
+
+  public getPlivoProvider(): PlivoTelephonyProvider {
+    return this.plivoProvider;
+  }
+
+  public getExotelProvider(): ExotelTelephonyProvider {
+    return this.exotelProvider;
+  }
+
+  public getTwilioProvider(): TwilioTelephonyProvider {
+    return this.twilioProvider;
+  }
+
+  public setProvider(providerName: 'plivo' | 'exotel' | 'twilio' | 'mock'): void {
+    if (providerName === 'plivo') this.activeProvider = this.plivoProvider;
+    else if (providerName === 'exotel') this.activeProvider = this.exotelProvider;
     else if (providerName === 'twilio') this.activeProvider = this.twilioProvider;
     else this.activeProvider = this.mockProvider;
+  }
+
+  public getAllProvidersStatus(): {
+    activeProvider: string;
+    providers: TelephonyProviderStatus[];
+  } {
+    return {
+      activeProvider: this.activeProvider.name,
+      providers: [
+        this.plivoProvider.getStatus(),
+        this.exotelProvider.getStatus(),
+        this.twilioProvider.getStatus(),
+        this.mockProvider.getStatus()
+      ]
+    };
+  }
+
+  public estimateCallCostInr(providerName: string, durationSeconds: number): {
+    provider: string;
+    minutes: number;
+    baseCallInr: number;
+    streamingInr: number;
+    gstInr: number;
+    totalEstimatedInr: number;
+    pricing?: TelephonyPricingProfile;
+  } {
+    const prov = this.getProviderByName(providerName);
+    const status = prov.getStatus();
+    const pricing = status.pricing;
+    const mins = Math.max(0, durationSeconds) / 60;
+    if (!pricing) {
+      return { provider: prov.name, minutes: mins, baseCallInr: 0, streamingInr: 0, gstInr: 0, totalEstimatedInr: 0 };
+    }
+    const baseCallInr = Number((mins * pricing.ratePerMinInr).toFixed(4));
+    const streamingInr = Number((mins * pricing.audioStreamingCostPerMinInr).toFixed(4));
+    const subtotal = baseCallInr + streamingInr;
+    const gstInr = Number(((subtotal * pricing.gstPercent) / 100).toFixed(4));
+    const totalEstimatedInr = Number((subtotal + gstInr).toFixed(2));
+    return {
+      provider: prov.name,
+      minutes: Number(mins.toFixed(2)),
+      baseCallInr,
+      streamingInr,
+      gstInr,
+      totalEstimatedInr,
+      pricing
+    };
   }
 
   public isConfigured(): boolean {

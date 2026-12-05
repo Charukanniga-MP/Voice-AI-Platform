@@ -1,6 +1,7 @@
-import OpenAI from 'openai';
 import { prisma } from '../db.js';
 import { knowledgeService } from './knowledge.js';
+import { llmRouter } from './llmRouter.service.js';
+import { normalizeLangCode } from '../utils/tanglish.js';
 
 export type ConversationIntent =
   | 'GREETING'
@@ -69,49 +70,16 @@ export interface ConversationalTurnResponse {
   isGrounded: boolean;
   confidence: number;
   sources?: any[];
-  provider?: 'gemini' | 'openai' | 'conversational-engine';
+  provider?: 'groq' | 'gemini' | 'deepseek' | 'openai' | 'ollama' | 'conversational-engine';
 }
 
 export class ConversationalIntelligenceService {
-  private openai: OpenAI | null = null;
-  private deepseek: OpenAI | null = null;
-  private geminiApiKey: string | null = null;
-  public isQuotaExhausted: boolean = false;
+  public get isQuotaExhausted(): boolean {
+    return llmRouter.isOpenAiQuotaExhausted;
+  }
 
   // In-memory per-call conversation context
   private sessionMemory = new Map<string, CallContextMemory>();
-
-  constructor() {
-    // 1. Initialize OpenAI SDK if valid key present
-    const openAiKey = process.env.OPENAI_API_KEY?.trim();
-    if (openAiKey && !openAiKey.includes('your-') && !openAiKey.includes('replace-')) {
-      try {
-        this.openai = new OpenAI({ apiKey: openAiKey });
-      } catch (err) {
-        console.warn('[ConversationalAI] OpenAI init skipped:', err);
-      }
-    }
-
-    // 2. Initialize DeepSeek LLM client if DEEPSEEK_API_KEY is configured
-    const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
-    if (deepseekKey && !deepseekKey.includes('your-') && !deepseekKey.includes('replace-')) {
-      try {
-        this.deepseek = new OpenAI({
-          apiKey: deepseekKey,
-          baseURL: 'https://api.deepseek.com'
-        });
-        console.log('✓ [ConversationalAI] DeepSeek LLM reasoning client initialized.');
-      } catch (err) {
-        console.warn('[ConversationalAI] DeepSeek init skipped:', err);
-      }
-    }
-
-    // 3. Initialize Google Gemini API key
-    const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
-    if (geminiKey && !geminiKey.includes('your-') && !geminiKey.includes('replace-')) {
-      this.geminiApiKey = geminiKey;
-    }
-  }
 
   /**
    * Get or initialize per-call session memory
@@ -140,7 +108,7 @@ export class ConversationalIntelligenceService {
   /**
    * Initial General Customer Support Greeting
    */
-  public getInitialGreeting(customerName?: string): string {
+  public getInitialGreeting(customerName?: string, language: string = 'en'): string {
     const hasName = Boolean(
       customerName &&
       customerName.toLowerCase() !== 'customer' &&
@@ -148,10 +116,16 @@ export class ConversationalIntelligenceService {
       customerName.toLowerCase() !== 'null' &&
       customerName.toLowerCase() !== 'undefined'
     );
+    const lang = normalizeLangCode(language);
+    if (lang === 'tanglish') {
+      return hasName
+        ? `Vanakkam ${customerName}! Kaira Technologies, Kovilpatti-ku varaverkirom. Naan Kaira, unga AI assistant. Ungalukku eppadi help pannalam?`
+        : `Vanakkam! Kaira Technologies, Kovilpatti-ku varaverkirom. Naan Kaira, unga AI assistant. Ungalukku eppadi help pannalam?`;
+    }
 
     return hasName
-      ? `Hello! Welcome ${customerName} to KAIRA customer support. I am Kaira, your virtual support specialist. How may I assist you today?`
-      : `Hello! Welcome to KAIRA customer support. I am Kaira, your virtual support specialist. How may I assist you today?`;
+      ? `Hello! Welcome ${customerName} to Kaira Technologies, Kovilpatti. I am Kaira, your AI assistant. How may I assist you today?`
+      : `Hello! Welcome to Kaira Technologies, Kovilpatti. I am Kaira, your AI assistant. How may I assist you today?`;
   }
 
   /**
@@ -169,7 +143,7 @@ export class ConversationalIntelligenceService {
     }
 
     // 2. Pure Greetings
-    if (/^(hi|hello|hey|good\s+(?:morning|afternoon|evening)|howdy)\b/i.test(clean) && clean.split(/\s+/).length <= 4) {
+    if (/^(hi|hello|hey|vanakkam|vanakam|good\s+(?:morning|afternoon|evening)|howdy)\b/i.test(clean) && clean.split(/\s+/).length <= 4) {
       return 'GREETING';
     }
 
@@ -262,6 +236,7 @@ export class ConversationalIntelligenceService {
     );
 
     const query = (req.query || '').trim();
+    const lang = normalizeLangCode(req.language);
     const intent = this.classifyIntent(query, memory);
     memory.currentIntent = intent;
 
@@ -271,7 +246,9 @@ export class ConversationalIntelligenceService {
     // 1. HUMAN_TRANSFER
     if (intent === 'HUMAN_TRANSFER') {
       memory.stage = 'escalated';
-      const answer = "Certainly. I'll help connect you with a support representative right away. Please hold the line for just a moment.";
+      const answer = lang === 'tanglish'
+        ? 'Kandippa! Unga call ah enga team member kitta ippo connect panren. Konjam line la irunga please.'
+        : "Certainly. I'll help connect you with a support representative right away. Please hold the line for just a moment.";
       memory.turns.push({ role: 'ai', text: answer, intent, timestamp: new Date() });
       return {
         answer,
@@ -287,7 +264,9 @@ export class ConversationalIntelligenceService {
     // 2. HELP_OFFER ("Can you help me?")
     if (intent === 'HELP_OFFER') {
       memory.stage = 'issue_intake';
-      const answer = "Of course! What would you like help with?";
+      const answer = lang === 'tanglish'
+        ? 'Kandippa help panren! Website, SEO, Social Media Marketing, Meta Ads, illana Kaira Technologies Kovilpatti pathi enna details venum nu sollunga?'
+        : "Of course! What would you like help with regarding Kaira Technologies' digital marketing or IT services?";
       memory.turns.push({ role: 'ai', text: answer, intent, timestamp: new Date() });
       return {
         answer,
@@ -415,12 +394,18 @@ export class ConversationalIntelligenceService {
     // 5. OUT_OF_DOMAIN ("I have wisdom teeth pain", "Order a pizza", etc.)
     if (intent === 'OUT_OF_DOMAIN') {
       const lower = query.toLowerCase();
-      let answer = "I specialize in KAIRA's customer communication and AI voice platform. While I cannot assist with dental or medical care, I'm here to help with your account, technical support, or platform features.";
+      let answer = lang === 'tanglish'
+        ? 'Naanga Kaira Technologies, Kovilpatti la Digital Marketing, SEO, Website Development, Meta Ads matrum Reels services matum panrom. Medical, dental, illana food delivery services naanga pannurathu illai.'
+        : "I represent Kaira Technologies in Kovilpatti, specializing in Digital Marketing, SEO, Website Development, Meta Ads, and Brand Videos. While I can't assist with dental or medical care, I'm happy to help with our digital services!";
 
       if (/\b(pizza|burger|food|restaurant)\b/i.test(lower)) {
-        answer = "I specialize in KAIRA's AI customer communication platform and cannot assist with food delivery, but I'd be glad to help with our voice solutions or support services!";
+        answer = lang === 'tanglish'
+          ? 'Naanga Kaira Technologies digital marketing & web agency, food delivery pannurathu illai. Aana digital marketing, SEO, illana website details venumna kelunga!'
+          : "I represent Kaira Technologies, Kovilpatti's digital marketing and IT services agency, and cannot help with food orders, but I'd be glad to help with websites, SEO, or marketing!";
       } else if (/\b(weather|temperature|forecast)\b/i.test(lower)) {
-        answer = "I focus on KAIRA's voice communication solutions and don't provide weather forecasts, but I'm happy to help you with our products or support inquiries!";
+        answer = lang === 'tanglish'
+          ? 'Naan Kaira Technologies Kovilpatti assistant, weather details illai. Aana unga business ku website, SEO, illana social media growth pathi help pannalam!'
+          : "I focus on Kaira Technologies' digital marketing and web solutions and don't provide weather forecasts, but I'm happy to help grow your business online!";
       }
 
       memory.turns.push({ role: 'ai', text: answer, intent, timestamp: new Date() });
@@ -438,8 +423,8 @@ export class ConversationalIntelligenceService {
     if (intent === 'GREETING') {
       const isCallActive = memory.turns.filter(t => t.role === 'customer').length > 1;
       const answer = isCallActive
-        ? "Hello! How can I help you today?"
-        : this.getInitialGreeting(req.customerContext?.customerName || memory.customerName);
+        ? (lang === 'tanglish' ? 'Vanakkam! Solunga, ungalukku enna help venum?' : 'Hello! How can I help you today?')
+        : this.getInitialGreeting(req.customerContext?.customerName || memory.customerName, lang);
 
       memory.turns.push({ role: 'ai', text: answer, intent, timestamp: new Date() });
       return {
@@ -482,7 +467,8 @@ export class ConversationalIntelligenceService {
     const kbResult = await knowledgeService.answerQuery(
       query,
       req.callHistory as any || [],
-      req.customerContext
+      req.customerContext,
+      req.language || 'en'
     );
 
     // If KB match has good confidence (>= 0.40) and is grounded
@@ -517,22 +503,24 @@ export class ConversationalIntelligenceService {
       };
     }
 
-    // 9. LLM REASONING LAYER (Gemini REST API or OpenAI) for Natural Support Conversation
-    const llmAnswer = await this.generateLlmResponse(query, memory, req.callHistory);
-    if (llmAnswer) {
-      memory.turns.push({ role: 'ai', text: llmAnswer, intent, timestamp: new Date() });
+    // 9. LLM REASONING LAYER (Compact RAG snippets -> Shared AI Brain Short Summary)
+    const llmResult = await this.generateLlmResponse(query, memory, req.callHistory, req.language);
+    if (llmResult) {
+      memory.turns.push({ role: 'ai', text: llmResult.text, intent, timestamp: new Date() });
       return {
-        answer: llmAnswer,
+        answer: llmResult.text,
         intent,
         requiresTransfer: false,
-        isGrounded: false,
+        isGrounded: llmResult.isGrounded,
         confidence: 0.9,
-        provider: this.geminiApiKey ? 'gemini' : (this.openai ? 'openai' : 'conversational-engine')
+        provider: llmResult.provider
       };
     }
 
     // 10. Default Polite Fallback
-    const fallbackAnswer = "I understand. I don't have that specific information in our verified records, but I can check your account details or connect you with a team member who can help.";
+    const fallbackAnswer = lang === 'tanglish'
+      ? 'Purinjuthu! Antha specific detail enga records la ippo illai, aana +91 6379430293 ku call pannalam illana team member kitta connect pannattuma?'
+      : "I understand. I don't have that specific detail in our verified records, but I can connect you with our team or you can reach us at +91 6379430293.";
     memory.turns.push({ role: 'ai', text: fallbackAnswer, intent, timestamp: new Date() });
     return {
       answer: fallbackAnswer,
@@ -545,123 +533,55 @@ export class ConversationalIntelligenceService {
   }
 
   /**
-   * LLM Response Generation (Google Gemini REST API / OpenAI SDK)
+   * Compact RAG + AI Brain Response Generation via shared LlmRouterService
    */
   private async generateLlmResponse(
     query: string,
-    memory: CallContextMemory,
-    callHistory?: any[]
-  ): Promise<string | null> {
-    const systemPrompt = `You are Kaira, a professional and courteous AI customer support specialist for KAIRA, a general-purpose real-time AI voice communication and customer support platform.
+    _memory: CallContextMemory,
+    callHistory?: any[],
+    targetLanguage?: string
+  ): Promise<{ text: string; provider: 'groq' | 'gemini' | 'deepseek' | 'openai' | 'ollama'; isGrounded: boolean } | null> {
+    let ragBlock = '';
+    let isGrounded = false;
+    try {
+      const partialMatches = (await knowledgeService.search(query))
+        .filter((m) => m.score >= 0.25)
+        .slice(0, 2);
+      if (partialMatches.length > 0) {
+        isGrounded = true;
+        ragBlock = `\n\nRELEVANT KB CONTEXT (use if helpful, keep reply 1-2 short sentences):\n` +
+          partialMatches
+            .map((m, idx) => `[${idx + 1}] ${m.entry.title}: ${(m.entry.answer || m.entry.content || '').replace(/\s+/g, ' ').trim().slice(0, 280)}`)
+            .join('\n');
+      }
+    } catch { }
+
+    const cleanLang = normalizeLangCode(targetLanguage);
+    const langRule = cleanLang === 'en'
+      ? ''
+      : cleanLang === 'tanglish'
+        ? '\n7. CRITICAL LANGUAGE RULE: Reply naturally in Tanglish (conversational Tamil words in Roman English script mixed with simple English terms, like Tamil callers speak on the phone). Do NOT reply in English only and do NOT use Tamil Unicode letters.'
+        : `\n7. Reply natively in language code '${cleanLang}'.`;
+
+    const systemPrompt = `You are Kaira, a warm and helpful AI assistant for Kaira Technologies, Kovilpatti — a digital marketing agency and IT services company (Social Media Marketing, Website Development, Local SEO, Google SEO, Meta Ads, Reels & Brand Videos, Creative Posters).
 
 STRICT CONVERSATIONAL GUIDELINES:
 1. Speak in a warm, helpful, natural, and concise tone (1 to 2 sentences max).
 2. Ask ONE relevant question at a time. Never overwhelm the caller.
 3. Understand short and incomplete sentences and maintain context from earlier turns.
-4. If the caller asks something outside of customer communication or business platform support (like medical, dental, food ordering), politely explain that KAIRA focuses on customer support and voice solutions, and redirect them.
-5. NEVER explain internal WebRTC, speech recognition, or technical architecture unless the customer explicitly asks how KAIRA works behind the scenes.
-6. Never invent pricing, contact numbers, or unverified company policies.`;
+4. If the caller asks something outside digital marketing, web/IT services, or Kaira Technologies Kovilpatti (like dental clinic, medical, food ordering), politely clarify that we are Kaira Technologies Kovilpatti (digital marketing & IT services) and redirect them.
+5. Never invent pricing, phone numbers, or unverified company policies. Official phone is +91 6379430293, email kairateamkvp@gmail.com, office 52b Pudu Road, Kovilpatti.${langRule}${ragBlock}`;
 
-    const recentHistory = (callHistory || []).slice(-4).map((h: any) => ({
-      role: (h.role || (h.sender === 'customer' ? 'user' : 'assistant')) === 'user' ? 'user' : 'model',
-      text: h.content || h.text || ''
-    })).filter(h => h.text);
+    const res = await llmRouter.generateShortReply({
+      systemPrompt,
+      userQuery: query,
+      history: callHistory,
+      maxTokens: 85,
+      temperature: 0.25
+    });
 
-    // 1. Try DeepSeek LLM Reasoning if configured
-    if (this.deepseek) {
-      try {
-        const messages: any[] = [
-          { role: 'system', content: systemPrompt },
-          ...(callHistory || []).slice(-4).map((h: any) => ({
-            role: (h.role || (h.sender === 'customer' ? 'user' : 'assistant')) === 'user' ? 'user' : 'assistant',
-            content: h.content || h.text || ''
-          })),
-          { role: 'user', content: query }
-        ];
-
-        const completion = await this.deepseek.chat.completions.create({
-          model: 'deepseek-chat',
-          messages,
-          temperature: 0.25,
-          max_tokens: 90
-        });
-
-        const reply = completion.choices[0]?.message?.content?.trim();
-        if (reply && reply.length > 3) {
-          return reply.replace(/\n+/g, ' ');
-        }
-      } catch (deepseekErr) {
-        console.warn('[ConversationalAI] DeepSeek API error, falling back to next provider:', deepseekErr);
-      }
-    }
-
-    // 2. Try Google Gemini REST API
-    if (this.geminiApiKey) {
-      try {
-        const contents = [
-          { role: 'user', parts: [{ text: `System Instruction: ${systemPrompt}` }] },
-          ...recentHistory.map(h => ({
-            role: h.role === 'model' ? 'model' : 'user',
-            parts: [{ text: h.text }]
-          })),
-          { role: 'user', parts: [{ text: query }] }
-        ];
-
-        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${this.geminiApiKey}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents,
-            generationConfig: {
-              temperature: 0.25,
-              maxOutputTokens: 90
-            }
-          })
-        });
-
-        if (resp.ok) {
-          const data: any = await resp.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-          if (text && text.length > 3) {
-            return text.replace(/\n+/g, ' ');
-          }
-        }
-      } catch (geminiErr) {
-        console.warn('[ConversationalAI] Gemini REST API error:', geminiErr);
-      }
-    }
-
-    // 2. Try OpenAI if configured
-    if (this.openai && !this.isQuotaExhausted) {
-      try {
-        const messages: any[] = [
-          { role: 'system', content: systemPrompt },
-          ...(callHistory || []).slice(-4).map((h: any) => ({
-            role: (h.role || (h.sender === 'customer' ? 'user' : 'assistant')) === 'user' ? 'user' : 'assistant',
-            content: h.content || h.text || ''
-          })),
-          { role: 'user', content: query }
-        ];
-
-        const completion = await this.openai.chat.completions.create({
-          model: 'gpt-4o-mini',
-          messages,
-          temperature: 0.25,
-          max_tokens: 80
-        });
-
-        const reply = completion.choices[0]?.message?.content?.trim();
-        if (reply && reply.length > 3) {
-          return reply.replace(/\n+/g, ' ');
-        }
-      } catch (err: any) {
-        if (err?.code === 'insufficient_quota' || err?.status === 429) {
-          this.isQuotaExhausted = true;
-        }
-      }
-    }
-
-    return null;
+    if (!res) return null;
+    return { text: res.text, provider: res.provider, isGrounded };
   }
 }
 

@@ -2,19 +2,67 @@ import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import https from 'https';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { prisma } from '../db.js';
 import { conversationalIntelligenceService } from './conversationalIntelligence.service.js';
 import { translationService } from './translation.js';
+import { normalizeLangCode } from '../utils/tanglish.js';
 import { ElevenLabsTtsProvider } from './tts/elevenlabs.provider.js';
+import { EdgeNeuralTtsProvider } from './tts/edge.provider.js';
 import { GoogleTranslateTtsProvider } from './tts/google.provider.js';
 import { DeepgramSttProvider } from './stt/deepgram.provider.js';
+import { WhisperSttProvider } from './stt/whisper.provider.js';
+import { ISttStream } from './stt/types.js';
 
+const execFileAsync = promisify(execFile);
 const elevenLabsTtsProvider = new ElevenLabsTtsProvider();
+const edgeTtsProvider = new EdgeNeuralTtsProvider();
 const googleTtsProvider = new GoogleTranslateTtsProvider();
+const whisperSttProvider = new WhisperSttProvider();
+
+async function convertAudioToMuLaw8k(audioBuffer: Buffer): Promise<Buffer | null> {
+  const tmpIn = path.join(os.tmpdir(), `kaira_tts_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
+  const tmpOut = path.join(os.tmpdir(), `kaira_tts_${Date.now()}_${Math.random().toString(36).slice(2)}.ulaw`);
+  try {
+    fs.writeFileSync(tmpIn, audioBuffer);
+    const pythonCandidates = [
+      path.resolve(process.cwd(), '..', '..', 'kaira-stt', '.venv', 'Scripts', 'python.exe'),
+      path.resolve(process.cwd(), '..', 'kaira-stt', '.venv', 'Scripts', 'python.exe'),
+      process.platform === 'win32' ? 'python' : 'python3'
+    ];
+    const pyBin = pythonCandidates.find(p => p === 'python' || p === 'python3' || fs.existsSync(p)) || 'python';
+    const pyCode = [
+      'import sys, av, numpy as np',
+      'chunks=[]',
+      'with av.open(sys.argv[1]) as c:',
+      '  r=av.AudioResampler(format="s16", layout="mono", rate=8000)',
+      '  for f in c.decode(audio=0):',
+      '    rf=r.resample(f)',
+      '    if rf:',
+      '      for item in (rf if isinstance(rf,list) else [rf]): chunks.append(item.to_ndarray().reshape(-1).astype(np.int16))',
+      'pcm=np.concatenate(chunks) if chunks else np.zeros(0,dtype=np.int16)',
+      's=pcm.astype(np.int32); sign=np.where(s<0,0x80,0); mag=np.minimum(np.abs(s),32635)+0x84',
+      'exp=np.zeros_like(mag)',
+      'for e in range(7,0,-1): exp=np.where((exp==0)&(mag>=(1<<(e+7))),e,exp)',
+      'man=(mag>>(exp+3))&0x0F; ulaw=(~(sign|(exp<<4)|man))&0xFF',
+      'open(sys.argv[2],"wb").write(ulaw.astype(np.uint8).tobytes())'
+    ].join('\n');
+    await execFileAsync(pyBin, ['-c', pyCode, tmpIn, tmpOut], { timeout: 10000 });
+    return fs.existsSync(tmpOut) ? fs.readFileSync(tmpOut) : null;
+  } catch {
+    return null;
+  } finally {
+    try { if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn); } catch { }
+    try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch { }
+  }
+}
 
 export interface ActiveMediaStreamSession {
   streamSid: string;
+  streamProvider: 'twilio' | 'plivo' | 'exotel';
   callSid: string;
   callId: string;
   language: string;
@@ -25,6 +73,7 @@ export interface ActiveMediaStreamSession {
   aiAutonomous: boolean;
   ws: WebSocket;
   deepgramWs?: WebSocket;
+  whisperStream?: ISttStream;
   isAiSpeaking: boolean;
   currentPlaybackCancel: boolean;
   recordedCustomerChunks: Buffer[];
@@ -140,7 +189,12 @@ export class TelephonyMediaStreamService {
 
     server.on('upgrade', (request, socket, head) => {
       const pathname = request.url?.split('?')[0] || '';
-      if (pathname === '/media-stream' || pathname === '/api/telephony/media-stream') {
+      if (
+        pathname === '/media-stream' ||
+        pathname === '/api/telephony/media-stream' ||
+        pathname === '/plivo-stream' ||
+        pathname === '/api/telephony/plivo/stream'
+      ) {
         this.wss!.handleUpgrade(request, socket, head, (ws) => {
           this.wss!.emit('connection', ws, request);
         });
@@ -148,11 +202,11 @@ export class TelephonyMediaStreamService {
     });
 
     this.wss.on('connection', (ws: WebSocket, request: http.IncomingMessage) => {
-      console.log(`[Twilio Media Stream] Incoming WebSocket connection from ${request.socket.remoteAddress}`);
+      console.log(`[Telephony Media Stream] Incoming WebSocket connection (${request.url}) from ${request.socket.remoteAddress}`);
       this.handleConnection(ws, request);
     });
 
-    console.log('✓ [Twilio Media Stream] Bidirectional WebSocket handler mounted on /media-stream');
+    console.log('✓ [Telephony Media Stream] Bidirectional WebSocket mounted on /media-stream (Twilio / Plivo / Exotel)');
   }
 
   /**
@@ -160,6 +214,11 @@ export class TelephonyMediaStreamService {
    */
   private handleConnection(ws: WebSocket, request: http.IncomingMessage): void {
     let currentStreamSid: string | null = null;
+    const urlObj = new URL(request.url || '/media-stream', 'http://localhost');
+    const urlParams: Record<string, string> = {};
+    urlObj.searchParams.forEach((v, k) => {
+      urlParams[k] = v;
+    });
 
     ws.on('message', async (data: WebSocket.RawData) => {
       try {
@@ -168,39 +227,45 @@ export class TelephonyMediaStreamService {
 
         switch (eventType) {
           case 'connected':
-            console.log('[Twilio Media Stream] Protocol handshake acknowledged.');
+            console.log('[Telephony Media Stream] Protocol handshake acknowledged.');
             break;
 
           case 'start':
-            currentStreamSid = msg.streamSid;
-            await this.handleStreamStart(ws, msg);
+            currentStreamSid = msg.streamSid || msg.stream_sid || msg.start?.streamId || msg.start?.stream_sid || `stream_${Date.now()}`;
+            await this.handleStreamStart(ws, msg, urlParams);
             break;
 
-          case 'media':
-            if (currentStreamSid) {
-              this.handleInboundAudio(currentStreamSid, msg.media.payload);
+          case 'media': {
+            const payload = msg.media?.payload || msg.media?.chunk;
+            const streamKey = currentStreamSid || msg.streamSid || msg.streamId || msg.stream_sid;
+            if (streamKey && payload) {
+              this.handleInboundAudio(streamKey, payload);
             }
             break;
+          }
 
+          case 'playedStream':
+          case 'checkpoint':
           case 'mark':
             if (currentStreamSid) {
               const session = this.sessions.get(currentStreamSid);
-              if (session && msg.mark?.name?.startsWith('ai_turn_end')) {
+              const markName = msg.mark?.name || msg.name || '';
+              if (session && (markName.startsWith('ai_turn_end') || eventType === 'playedStream')) {
                 session.isAiSpeaking = false;
-                console.log(`[Twilio Media Stream] Completed playback of turn on handset: ${msg.mark.name}`);
+                console.log(`[Telephony Media Stream] Completed playback on handset: ${markName || eventType}`);
               }
             }
             break;
 
           case 'stop':
             if (currentStreamSid) {
-              console.log(`[Twilio Media Stream] Stream stopped by carrier for ${currentStreamSid}`);
+              console.log(`[Telephony Media Stream] Stream stopped by carrier for ${currentStreamSid}`);
               await this.handleStreamStop(currentStreamSid);
             }
             break;
         }
       } catch (err) {
-        console.warn('[Twilio Media Stream] Message handling error:', err);
+        console.warn('[Telephony Media Stream] Message handling error:', err);
       }
     });
 
@@ -219,21 +284,40 @@ export class TelephonyMediaStreamService {
   /**
    * On Stream Start: Initialize Deepgram STT, session state, and deliver initial greeting
    */
-  private async handleStreamStart(ws: WebSocket, msg: any): Promise<void> {
-    const streamSid = msg.streamSid;
-    const callSid = msg.start?.callSid || msg.callSid;
-    const customParams = msg.start?.customParameters || {};
+  private async handleStreamStart(ws: WebSocket, msg: any, urlParams: Record<string, string> = {}): Promise<void> {
+    const streamSid = msg.streamSid || msg.stream_sid || msg.start?.streamId || msg.start?.stream_sid || `stream_${Date.now()}`;
+    const callSid = msg.start?.callSid || msg.start?.callId || msg.start?.call_sid || msg.callSid || `call_${Date.now()}`;
+
+    const plivoExtra: Record<string, string> = {};
+    if (typeof msg.start?.extra_headers === 'string') {
+      for (const pair of msg.start.extra_headers.split(',')) {
+        const [k, ...rest] = pair.split('=');
+        if (k && rest.length > 0) plivoExtra[k.trim()] = rest.join('=').trim();
+      }
+    }
+
+    const customParams = {
+      ...urlParams,
+      ...plivoExtra,
+      ...(msg.start?.customParameters || {}),
+      ...(msg.start?.custom_parameters || {})
+    };
+
+    const detectedProvider = (customParams.provider || (msg.start?.streamId ? 'plivo' : msg.start?.stream_sid ? 'exotel' : 'twilio')).toLowerCase();
+    const streamProvider: 'twilio' | 'plivo' | 'exotel' =
+      detectedProvider === 'plivo' ? 'plivo' : detectedProvider === 'exotel' ? 'exotel' : 'twilio';
 
     const callId = customParams.callId || `pstn_${Date.now()}`;
-    const language = (customParams.language || 'en').toLowerCase().slice(0, 2);
-    const customerName = customParams.customerName || 'Customer';
-    const customerId = customParams.customerId || null;
-    const agentId = customParams.agentId || null;
+    const language = normalizeLangCode(customParams.language || customParams.lang || 'en');
+    const customerName = customParams.customerName || customParams.name || 'Customer';
+    const customerId = customParams.customerId || undefined;
+    const agentId = customParams.agentId || undefined;
 
-    console.log(`[Twilio Media Stream] Started stream ${streamSid} for Call ${callId} (${callSid}) in ${language.toUpperCase()}`);
+    console.log(`[Telephony Media Stream:${streamProvider.toUpperCase()}] Started stream ${streamSid} for Call ${callId} (${callSid}) in ${language.toUpperCase()}`);
 
     const session: ActiveMediaStreamSession = {
       streamSid,
+      streamProvider,
       callSid,
       callId,
       language,
@@ -306,7 +390,33 @@ export class TelephonyMediaStreamService {
   private initDeepgramStream(session: ActiveMediaStreamSession): void {
     const deepgramKey = process.env.DEEPGRAM_API_KEY?.trim();
     if (!deepgramKey || deepgramKey.includes('your-')) {
-      console.warn('[Twilio Media Stream] Deepgram API key missing. Live telephone STT requires DEEPGRAM_API_KEY.');
+      console.warn('[Twilio Media Stream] Deepgram key missing. Activating Whisper STT fallback stream (Groq / kaira-stt / OpenAI).');
+      void whisperSttProvider.createStream({
+        language: session.language,
+        sampleRate: 8000,
+        endpointingMs: 650
+      }).then((stream) => {
+        session.whisperStream = stream;
+        stream.onTranscript((ev) => {
+          if (!ev.text) return;
+          if (session.isAiSpeaking && ev.text.length > 2) {
+            this.handleBargeIn(session);
+          }
+          if (this.io) {
+            this.io.to('role:agent').to('role:admin').emit('telephony:interim_transcript', {
+              callId: session.callId,
+              text: ev.text,
+              isFinal: true,
+              speaker: 'customer'
+            });
+          }
+          if (ev.text.length > 1) {
+            this.processCustomerSpeechTurn(session, ev.text);
+          }
+        });
+      }).catch((err) => {
+        console.warn('[Twilio Media Stream] Whisper fallback stream warning:', err);
+      });
       return;
     }
 
@@ -392,9 +502,11 @@ export class TelephonyMediaStreamService {
       const rawChunk = Buffer.from(payloadBase64, 'base64');
       session.recordedCustomerChunks.push(rawChunk);
 
-      // Forward directly to Deepgram streaming STT
+      // Forward directly to Deepgram streaming STT or Whisper fallback VAD stream
       if (session.deepgramWs && session.deepgramWs.readyState === WebSocket.OPEN) {
         session.deepgramWs.send(rawChunk);
+      } else if (session.whisperStream) {
+        session.whisperStream.write(rawChunk);
       }
     } catch { }
   }
@@ -406,12 +518,19 @@ export class TelephonyMediaStreamService {
     session.currentPlaybackCancel = true;
     session.isAiSpeaking = false;
 
-    // Send clear event to purge Twilio audio buffer on the carrier line
+    // Clear audio buffer on carrier line (Twilio / Plivo / Exotel)
     if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-      session.ws.send(JSON.stringify({
-        event: 'clear',
-        streamSid: session.streamSid
-      }));
+      if (session.streamProvider === 'plivo') {
+        session.ws.send(JSON.stringify({
+          event: 'clearAudio',
+          streamId: session.streamSid
+        }));
+      } else {
+        session.ws.send(JSON.stringify({
+          event: 'clear',
+          streamSid: session.streamSid
+        }));
+      }
     }
 
     if (this.io) {
@@ -427,9 +546,12 @@ export class TelephonyMediaStreamService {
    */
   private async playInitialGreeting(session: ActiveMediaStreamSession): Promise<void> {
     const lang = session.language;
-    let greetingText = session.language === 'ta'
-      ? `வணக்கம் ${session.customerName !== 'Customer' ? session.customerName : ''}! KAIRA வாடிக்கையாளர் தொடர்புக்கு வரவேற்கிறோம். நான் உங்கள் AI குரல் உதவியாளர். உங்களுக்கு எவ்வாறு உதவ முடியும்?`
-      : `Hello ${session.customerName !== 'Customer' ? session.customerName : ''}! Welcome to KAIRA customer support. I am Kaira, your AI voice assistant. How may I assist you today?`;
+    const nameSuffix = session.customerName !== 'Customer' ? ` ${session.customerName}` : '';
+    const greetingText = lang === 'ta'
+      ? `வணக்கம்${nameSuffix}! Kaira Technologies, Kovilpatti-க்கு வரவேற்கிறோம். நான் Kaira, உங்கள் AI உதவியாளர். எப்படி உதவ முடியும்?`
+      : lang === 'tanglish'
+        ? `Vanakkam${nameSuffix}! Kaira Technologies, Kovilpatti-ku varaverkirom. Naan Kaira, unga AI assistant. Ungalukku eppadi help pannalam?`
+        : `Hello${nameSuffix}! Welcome to Kaira Technologies, Kovilpatti. I am Kaira, your AI voice assistant. How may I assist you today?`;
 
     // Persist transcript
     try {
@@ -621,7 +743,21 @@ export class TelephonyMediaStreamService {
       }
     }
 
-    // 2. Fallback: Google Cloud TTS with direct MULAW 8000Hz encoding
+    // 2. Try Free Microsoft Edge Neural TTS (converted to 8kHz mu-law)
+    if (!mulawBuffer && edgeTtsProvider.isConfigured()) {
+      try {
+        const edgeMp3 = await edgeTtsProvider.synthesize(text, session.language);
+        const converted = await convertAudioToMuLaw8k(edgeMp3);
+        if (converted && converted.length > 0) {
+          mulawBuffer = converted;
+          console.log(`[Twilio Media Stream] Synthesized ${mulawBuffer.length} bytes ulaw_8000 via Edge Neural TTS.`);
+        }
+      } catch (err) {
+        console.warn('[Twilio Media Stream] Edge Neural TTS fallback warning:', err);
+      }
+    }
+
+    // 3. Fallback: Google Cloud TTS
     if (!mulawBuffer && googleTtsProvider.isConfigured()) {
       try {
         const langCode = session.language === 'ta' ? 'ta-IN' : 'en-IN';
@@ -649,31 +785,50 @@ export class TelephonyMediaStreamService {
 
     for (let offset = 0; offset < mulawBuffer.length; offset += CHUNK_SIZE) {
       if (session.currentPlaybackCancel || session.ws.readyState !== WebSocket.OPEN) {
-        console.log('[Twilio Media Stream] Audio streaming cancelled by interruption.');
+        console.log('[Telephony Media Stream] Audio streaming cancelled by interruption.');
         break;
       }
 
       const chunk = mulawBuffer.subarray(offset, Math.min(offset + CHUNK_SIZE, mulawBuffer.length));
-      session.ws.send(JSON.stringify({
-        event: 'media',
-        streamSid: session.streamSid,
-        media: {
-          payload: chunk.toString('base64')
-        }
-      }));
+      if (session.streamProvider === 'plivo') {
+        session.ws.send(JSON.stringify({
+          event: 'playAudio',
+          media: {
+            contentType: 'audio/x-mulaw',
+            sampleRate: 8000,
+            payload: chunk.toString('base64')
+          }
+        }));
+      } else {
+        session.ws.send(JSON.stringify({
+          event: 'media',
+          streamSid: session.streamSid,
+          media: {
+            payload: chunk.toString('base64')
+          }
+        }));
+      }
 
       await new Promise(r => setTimeout(r, CHUNK_DELAY_MS));
     }
 
-    // Send mark to detect when caller finishes hearing this sentence
+    // Send mark / checkpoint to detect when caller finishes hearing this sentence
     if (!session.currentPlaybackCancel && session.ws.readyState === WebSocket.OPEN) {
-      session.ws.send(JSON.stringify({
-        event: 'mark',
-        streamSid: session.streamSid,
-        mark: {
+      if (session.streamProvider === 'plivo') {
+        session.ws.send(JSON.stringify({
+          event: 'checkpoint',
+          streamId: session.streamSid,
           name: `ai_turn_end_${Date.now()}`
-        }
-      }));
+        }));
+      } else {
+        session.ws.send(JSON.stringify({
+          event: 'mark',
+          streamSid: session.streamSid,
+          mark: {
+            name: `ai_turn_end_${Date.now()}`
+          }
+        }));
+      }
     }
   }
 
@@ -688,6 +843,9 @@ export class TelephonyMediaStreamService {
     try {
       if (session.deepgramWs && session.deepgramWs.readyState === WebSocket.OPEN) {
         session.deepgramWs.close();
+      }
+      if (session.whisperStream) {
+        session.whisperStream.finish();
       }
     } catch { }
 

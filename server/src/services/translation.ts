@@ -1,9 +1,11 @@
 import OpenAI from 'openai';
 import { prisma } from '../db.js';
 import { knowledgeService, FALLBACK_MESSAGE, COPILOT_NOT_FOUND_MESSAGE, CustomerContext, GroundedSource } from './knowledge.js';
+import { normalizeLangCode, isTanglishText, expandTanglishForSearch, toTanglishFallback } from '../utils/tanglish.js';
 
 export const SUPPORTED_LANGUAGES: Record<string, { name: string; nativeName: string; bcp47: string }> = {
   en: { name: 'English', nativeName: 'English', bcp47: 'en-US' },
+  tanglish: { name: 'Tanglish', nativeName: 'Tanglish (தமிழ் + Eng)', bcp47: 'en-IN' },
   ta: { name: 'Tamil', nativeName: 'தமிழ்', bcp47: 'ta-IN' },
   te: { name: 'Telugu', nativeName: 'తెలుగు', bcp47: 'te-IN' },
   ml: { name: 'Malayalam', nativeName: 'മലയാളം', bcp47: 'ml-IN' },
@@ -63,6 +65,7 @@ export class TranslationService {
     this.translationCache.set(`en->tr:${baseGreeting}`, "Merhaba! KAIRA'ya hoş geldiniz. Ben yapay zeka asistanınızım. Bugün size nasıl yardımcı olabilirim?");
     this.translationCache.set(`en->id:${baseGreeting}`, "Halo! Selamat datang di KAIRA. Saya asisten AI Anda. Ada yang bisa saya bantu hari ini?");
     this.translationCache.set(`en->vi:${baseGreeting}`, "Xin chào! Chào mừng bạn đến với KAIRA. Tôi là trợ lý AI của bạn. Tôi có thể giúp gì cho bạn hôm nay?");
+    this.translationCache.set(`en->tanglish:${baseGreeting}`, "Vanakkam! Kaira Technologies, Kovilpatti-ku varaverkirom. Naan Kaira, unga AI assistant. Ungalukku eppadi help pannalam?");
 
     // Pre-cache primary Knowledge Base responses for ultra-fast voice responses (<50ms) across all regional languages
     const productsAnswer = "KAIRA offers three primary products: KAIRA VoiceCore (autonomous bidirectional AI voice agent), KAIRA LiveEscalate (real-time voice call transfer to human administrators and agents), and KAIRA Omnichannel Hub (centralized call analytics, tickets, and monitoring).";
@@ -98,8 +101,16 @@ export class TranslationService {
 
   // Get language display name
   public getLanguageName(code: string): string {
-    const norm = (code || 'en').toLowerCase().slice(0, 2);
+    const norm = normalizeLangCode(code);
     return SUPPORTED_LANGUAGES[norm]?.name || 'English';
+  }
+
+  public expandTanglishForSearch(query: string): string {
+    return expandTanglishForSearch(query);
+  }
+
+  public toTanglishFallback(englishText: string, sourceEntryId?: string): string {
+    return toTanglishFallback(englishText, sourceEntryId);
   }
 
   // Automatic language detection from Unicode script analysis and transliterated speech
@@ -124,6 +135,11 @@ export class TranslationService {
       return 'hi';
     }
 
+    // Tanglish detection (Romanized Tamil + English code-mixed queries)
+    if (isTanglishText(trimmed)) {
+      return 'tanglish';
+    }
+
     const lower = trimmed.toLowerCase();
     const words = lower.split(/\s+/).filter(w => w.length >= 2);
     // Never switch language on a single Latin word to prevent greeting-triggered false switches
@@ -139,8 +155,7 @@ export class TranslationService {
     if (/\b(terima\s+kasih|tolong\s+saya|bagaimana\s+cara|selamat\s+pagi)\b/.test(lower)) return 'id';
     if (/\b(xin\s+ch[aà]o|c[aá]m\s+[oơ]n|l[aà]m\s+[oơ]n)\b/.test(lower)) return 'vi';
 
-    // Transliterated Indian language multi-word patterns (require at least 2 distinct language tokens)
-    if (/\b(vanakkam|solunga|eppadi|ungalukku|nandri)\b/.test(lower) && /\b(ennudaiya|thaniya|thirumba|irukku|panriga)\b/.test(lower)) return 'ta';
+    // Transliterated Indian language multi-word patterns
     if (/\b(namaste|kaise|kripya|madad|bataiye)\b/.test(lower) && /\b(apka|samajh|kahiye|chahiye|karein)\b/.test(lower)) return 'hi';
     if (/\b(namaskaramu|ela|unnaru|dhanyavadalu|meeru)\b/.test(lower) && /\b(sahayam|cheyandi|undi|kavali)\b/.test(lower)) return 'te';
     if (/\b(namaskara|hegidira|dhanyavada|enu|nimma)\b/.test(lower) && /\b(sahaya|madi|beku|ide)\b/.test(lower)) return 'kn';
@@ -213,11 +228,17 @@ export class TranslationService {
 
   // Translate text between languages
   public async translateText(text: string, targetLanguage: string, sourceLanguage: string = 'en'): Promise<string> {
-    const rawTarget = (targetLanguage || 'en').toLowerCase().slice(0, 2);
-    const rawSource = (sourceLanguage || 'en').toLowerCase().slice(0, 2);
+    const rawTarget = normalizeLangCode(targetLanguage);
+    const rawSource = normalizeLangCode(sourceLanguage);
 
     if (rawTarget === rawSource || !text?.trim()) {
       return text;
+    }
+    if (rawTarget === 'tanglish') {
+      return this.toTanglishFallback(text);
+    }
+    if (rawSource === 'tanglish' && rawTarget === 'en') {
+      return this.expandTanglishForSearch(text);
     }
 
     const cacheKey = `${rawSource}->${rawTarget}:${text.trim()}`;
@@ -268,16 +289,18 @@ export class TranslationService {
       };
     }
 
-    // Detect if customer spoke in a specific regional language
+    // Detect if customer spoke in a specific regional language or Tanglish
     const detectedLang = this.detectLanguage(trimmed);
-    let normLang = (customerLang || 'en').toLowerCase().slice(0, 2);
+    let normLang = normalizeLangCode(customerLang);
     if (detectedLang !== 'en' && detectedLang !== normLang) {
       normLang = detectedLang;
     }
 
     // Convert query to English for universal understanding & KB matching
     let englishQuery = trimmed;
-    if (detectedLang !== 'en') {
+    if (detectedLang === 'tanglish' || normLang === 'tanglish') {
+      englishQuery = this.expandTanglishForSearch(trimmed);
+    } else if (detectedLang !== 'en') {
       englishQuery = await this.translateText(trimmed, 'en', detectedLang);
     }
 
@@ -289,12 +312,12 @@ export class TranslationService {
       })).filter(h => h.content)
       : [];
 
-    // Query KnowledgeService with english representation, multi-turn history, and live customerContext
-    const grounded = await knowledgeService.answerQuery(englishQuery, formattedHistory, customerContext);
+    // Query KnowledgeService with english representation, multi-turn history, target language, and live customerContext
+    const grounded = await knowledgeService.answerQuery(englishQuery, formattedHistory, customerContext, normLang);
 
-    // Localize answer back to customer's language
+    // Localize answer back to customer's language (skip translating if Tanglish already generated natively)
     let localizedAnswer = grounded.answer;
-    if (normLang !== 'en' && localizedAnswer) {
+    if (normLang !== 'en' && normLang !== 'tanglish' && localizedAnswer) {
       localizedAnswer = await this.translateText(localizedAnswer, normLang, 'en');
     }
 
@@ -341,13 +364,15 @@ export class TranslationService {
     }
 
     const detectedLang = this.detectLanguage(trimmed);
-    let normLang = (customerLang || 'en').toLowerCase().slice(0, 2);
+    let normLang = normalizeLangCode(customerLang);
     if (detectedLang !== 'en' && detectedLang !== normLang) {
       normLang = detectedLang;
     }
 
     let englishQuery = trimmed;
-    if (detectedLang !== 'en') {
+    if (detectedLang === 'tanglish' || normLang === 'tanglish') {
+      englishQuery = this.expandTanglishForSearch(trimmed);
+    } else if (detectedLang !== 'en') {
       englishQuery = await this.translateText(trimmed, 'en', detectedLang);
     }
 
